@@ -1096,6 +1096,29 @@ impl CodeGenerator {
             54 | 55 => code.push_str(&format!(
                 "{ind}memory.write_u64({ea}, ctx.get_fpr({frt}).to_bits()).unwrap_or(());\n"
             )),
+            56 | 57 | 60 | 61 => {
+                let displacement = ((raw << 20) as i32) >> 20;
+                let single = raw & (1 << 15) != 0;
+                let gqr = (raw >> 12) & 7;
+                let base = if ra == 0 {
+                    "0u32".to_string()
+                } else {
+                    format!("ctx.get_register({ra})")
+                };
+                let operation = if primary < 60 {
+                    "load_quantized_pair"
+                } else {
+                    "store_quantized_pair"
+                };
+                code.push_str(&format!(
+                    "{ind}{{ let addr = {base}.wrapping_add({}u32); ctx.{operation}(memory, addr, {frt}, {single}, {gqr})?;",
+                    displacement as u32
+                ));
+                if primary & 1 != 0 {
+                    code.push_str(&format!(" ctx.set_register({ra}, addr);"));
+                }
+                code.push_str(" }\n");
+            }
             4 | 59 | 63 => {
                 // Extended FP arithmetic (single=59, double=63, paired-single=4
                 // approximated as scalar).

@@ -1025,15 +1025,8 @@ impl Instruction {
 
             // Opcode 55: Floating-point store double with update (stfdu) - already implemented above
 
-            // Opcode 56: Load floating-point as integer word (lfiwax)
-            // Format: lfiwax FRT, RA, RB
-            // Handled in extended opcodes
-            56 => (InstructionType::Unknown, SmallVec::new()),
-
-            // Opcode 57: Load floating-point as integer word zero (lfiwzx)
-            // Format: lfiwzx FRT, RA, RB
-            // Handled in extended opcodes
-            57 => (InstructionType::Unknown, SmallVec::new()),
+            // psq_l / psq_lu
+            56 | 57 => (InstructionType::FloatingPoint, SmallVec::new()),
 
             // Opcode 58: Store floating-point as integer word (stfiwx)
             // Format: stfiwx FRS, RA, RB
@@ -1047,15 +1040,8 @@ impl Instruction {
             // fmadds/...). Decoded from the raw word in codegen.
             59 => (InstructionType::FloatingPoint, SmallVec::new()),
 
-            // Opcode 60: Floating-point operations (primary opcode 60)
-            // Format: Various floating-point instructions
-            // Handled in extended opcodes (opcode 63)
-            60 => (InstructionType::Unknown, SmallVec::new()),
-
-            // Opcode 61: Floating-point operations (primary opcode 61)
-            // Format: Various floating-point instructions
-            // Handled in extended opcodes (opcode 63)
-            61 => (InstructionType::Unknown, SmallVec::new()),
+            // psq_st / psq_stu
+            60 | 61 => (InstructionType::FloatingPoint, SmallVec::new()),
 
             // Opcode 62: Floating-point operations (primary opcode 62)
             // Format: Various floating-point instructions

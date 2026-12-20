@@ -661,6 +661,45 @@ impl Default for MemoryManager {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn quantized_matrix_writes_complete_xf_before_draw_done() -> anyhow::Result<()> {
+        use super::{gx, MemoryManager};
+        let mut memory = MemoryManager::new();
+        let mut cpu = crate::runtime::context::CpuContext::new();
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        memory.attach_gx_output(send);
+        let source = 0x8000_0100;
+        let words = [-2.0f32, 1.5, 3.0, -0.5];
+        for (index, value) in words.into_iter().enumerate() {
+            memory.write_u32(source + index as u32 * 4, value.to_bits())?;
+        }
+        memory.write_u8(gx::PORT, 0x10)?;
+        memory.write_u32(gx::PORT, 0x0003_0018)?;
+        for register in 0..2 {
+            cpu.load_quantized_pair(&memory, source + register as u32 * 8, register, false, 0)?;
+            cpu.store_quantized_pair(&mut memory, gx::PORT, register, false, 0)?;
+        }
+        memory.write_u8(gx::PORT, 0x61)?;
+        memory.write_u32(gx::PORT, 0x4500_0002)?;
+        let batch = receive.try_recv()?;
+        assert!(matches!(
+            batch.commands.as_slice(),
+            [gx::Command::Xf(0x18, values), gx::Command::Bp(0x45, 2)]
+            if values.as_slice() == words.map(f32::to_bits)
+        ));
+
+        // Load signed bytes at scale 2 and store signed halfwords at scale 3.
+        cpu.gqr[1] = 0x0206_0307;
+        memory.write_u16(source, 0xf808)?;
+        cpu.load_quantized_pair(&memory, source, 3, false, 1)?;
+        cpu.store_quantized_pair(&mut memory, source + 8, 3, false, 1)?;
+        assert_eq!(memory.read_u32(source + 8)?, 0xfff0_0010);
+        cpu.load_quantized_pair(&memory, source, 3, true, 1)?;
+        cpu.store_quantized_pair(&mut memory, source + 8, 3, false, 1)?;
+        assert_eq!(memory.read_u32(source + 8)?, 0xfff0_0008);
+        Ok(())
+    }
+
+    #[test]
     fn gx_fifo_decodes_mixed_widths() -> anyhow::Result<()> {
         use super::{gx, MemoryManager};
         let mut memory = MemoryManager::new();

@@ -220,12 +220,14 @@ mod tests {
         memory.write_u8(port, 0x61)?;
         memory.write_u32(port, 0x4500_0002)?;
         let vertices = GuestGraphics::default().consume(receive.try_recv()?.commands);
-        assert_eq!(vertices.len(), 3);
         assert_eq!(
-            vertices[0],
-            [-0.5, -0.5, 0.0, 1.0, 1.0, 0.0, 128.0 / 255.0, 1.0]
+            vertices,
+            [
+                [-0.5, -0.5, 0.0, 1.0, 1.0, 0.0, 128.0 / 255.0, 1.0],
+                [0.5, -0.5, 0.0, 1.0, 1.0, 0.0, 128.0 / 255.0, 1.0],
+                [0.0, 0.5, 0.0, 1.0, 1.0, 0.0, 128.0 / 255.0, 1.0],
+            ]
         );
-        assert_eq!(vertices[2][..4], [0.0, 0.5, 0.0, 1.0]);
         Ok(())
     }
 }

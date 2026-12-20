@@ -1,3 +1,7 @@
+fn quantization_scale(control: u32) -> i32 {
+    ((control << 18) as i32) >> 26
+}
+
 // CPU context
 #[derive(Debug, Clone)]
 pub struct CpuContext {
@@ -13,6 +17,7 @@ pub struct CpuContext {
     pub srr0: u32,
     pub srr1: u32,
     pub gqr: [u32; 8],
+    ps1: [f64; 32],
     continuation_owners: std::collections::HashMap<u32, u32>,
     resume_block: Option<u32>,
     timebase: std::time::Instant,
@@ -33,6 +38,7 @@ impl CpuContext {
             srr0: 0,
             srr1: 0,
             gqr: [0; 8],
+            ps1: [0.0; 32],
             continuation_owners: Default::default(),
             resume_block: None,
             timebase: std::time::Instant::now(),
@@ -41,6 +47,95 @@ impl CpuContext {
 
     pub fn timebase(&self) -> u64 {
         super::sdk::timer::timebase_ticks(self.elapsed())
+    }
+
+    pub fn load_quantized_pair(
+        &mut self,
+        memory: &super::memory::MemoryManager,
+        address: u32,
+        register: usize,
+        single: bool,
+        gqr: usize,
+    ) -> anyhow::Result<()> {
+        let control = self.gqr[gqr] >> 16;
+        let format = control & 7;
+        let scale = 2.0f64.powi(-quantization_scale(control));
+        let load = |address| -> anyhow::Result<f64> {
+            Ok(match format {
+                0 => f64::from(f32::from_bits(memory.read_u32(address)?)),
+                4 => f64::from(memory.read_u8(address)?) * scale,
+                5 => f64::from(memory.read_u16(address)?) * scale,
+                6 => f64::from(memory.read_u8(address)? as i8) * scale,
+                7 => f64::from(memory.read_u16(address)? as i16) * scale,
+                _ => anyhow::bail!("reserved paired-single load format {format}"),
+            })
+        };
+        let first = load(address)?;
+        let second = if single {
+            1.0
+        } else {
+            let width = if format == 0 { 4 } else { 1 + (format & 1) };
+            load(address.wrapping_add(width))?
+        };
+        self.fpr[register] = first;
+        self.ps1[register] = second;
+        Ok(())
+    }
+
+    pub fn store_quantized_pair(
+        &self,
+        memory: &mut super::memory::MemoryManager,
+        address: u32,
+        register: usize,
+        single: bool,
+        gqr: usize,
+    ) -> anyhow::Result<()> {
+        let [first, second] = [self.fpr[register], self.ps1[register]];
+        let control = self.gqr[gqr];
+        let scale = 2.0f64.powi(quantization_scale(control));
+        match control & 7 {
+            0 => {
+                let first = (first as f32).to_bits();
+                if single {
+                    memory.write_u32(address, first)
+                } else {
+                    let second = (second as f32).to_bits();
+                    memory.write_u64(address, (u64::from(first) << 32) | u64::from(second))
+                }
+            }
+            4 | 6 => {
+                let encode = |value: f64| {
+                    if control & 2 == 0 {
+                        (value * scale) as u8
+                    } else {
+                        (value * scale) as i8 as u8
+                    }
+                };
+                if single {
+                    memory.write_u8(address, encode(first))
+                } else {
+                    memory.write_u16(address, u16::from_be_bytes([encode(first), encode(second)]))
+                }
+            }
+            5 | 7 => {
+                let encode = |value: f64| {
+                    if control & 2 == 0 {
+                        (value * scale) as u16
+                    } else {
+                        (value * scale) as i16 as u16
+                    }
+                };
+                if single {
+                    memory.write_u16(address, encode(first))
+                } else {
+                    memory.write_u32(
+                        address,
+                        (u32::from(encode(first)) << 16) | u32::from(encode(second)),
+                    )
+                }
+            }
+            format => anyhow::bail!("reserved paired-single store format {format}"),
+        }
     }
 
     pub(super) fn elapsed(&self) -> std::time::Duration {
