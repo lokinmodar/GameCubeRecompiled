@@ -22,6 +22,7 @@
 use super::audio::{self, AudioStream};
 use super::dsp::{self, DspInterface};
 use super::exi::{self, ExpansionInterface};
+use super::gx;
 use super::video::{self, VideoInterrupts};
 use anyhow::{Context, Result};
 
@@ -43,6 +44,7 @@ pub struct MemoryManager {
     dsp: DspInterface,
     video: VideoInterrupts,
     audio: AudioStream,
+    gx: gx::Fifo,
 }
 
 impl MemoryManager {
@@ -67,6 +69,7 @@ impl MemoryManager {
             dsp: DspInterface::default(),
             video: VideoInterrupts::default(),
             audio: AudioStream::new(),
+            gx: gx::Fifo::default(),
         }
     }
 
@@ -138,6 +141,10 @@ impl MemoryManager {
     /// Write a byte to I/O register space.
     #[inline]
     pub fn write_io_u8(&mut self, address: u32, value: u8) -> Result<()> {
+        if address == gx::PORT {
+            self.gx.write(&[value], &self.ram);
+            return Ok(());
+        }
         let offset = (address.wrapping_sub(0xCC000000u32)) as usize;
         if offset < self.io_regs.len() {
             self.io_regs[offset] = value;
@@ -163,7 +170,7 @@ impl MemoryManager {
                 } else {
                     0
                 };
-                return Ok((cause & !PI_DSP) | dsp);
+                return Ok((cause & !(PI_DSP | gx::PI_INTERRUPTS)) | dsp | self.gx.cause());
             }
             _ => {}
         }
@@ -190,6 +197,14 @@ impl MemoryManager {
     #[inline]
     pub fn write_io_u32(&mut self, address: u32, value: u32) -> Result<()> {
         match address {
+            gx::PORT => {
+                self.gx.write(&value.to_be_bytes(), &self.ram);
+                return Ok(());
+            }
+            0xCC00_1008 => {
+                self.write_u16(address, (value >> 16) as u16)?;
+                return self.write_u16(gx::PE_CONTROL, value as u16);
+            }
             audio::CONTROL => {
                 self.audio.write_control(value);
                 return Ok(());
@@ -227,6 +242,10 @@ impl MemoryManager {
     /// Get raw RAM reference for direct access (e.g. texture decoding).
     pub fn ram_slice(&self) -> &[u8] {
         &self.ram
+    }
+
+    pub fn attach_gx_output(&mut self, output: std::sync::mpsc::SyncSender<Vec<gx::Command>>) {
+        self.gx.attach(output);
     }
 
     /// Read a single byte from memory.
@@ -267,6 +286,11 @@ impl MemoryManager {
     /// ```
     #[inline] // Hot path - may be inlined
     pub fn read_u16(&self, address: u32) -> Result<u16> {
+        match address {
+            gx::PE_CONTROL => return Ok(self.gx.control()),
+            gx::PE_TOKEN => return Ok(self.gx.token()),
+            _ => {}
+        }
         if let Some(value) = self.dsp.read_halfword(address) {
             return Ok(value);
         }
@@ -353,6 +377,9 @@ impl MemoryManager {
     /// ```
     #[inline] // Hot path - may be inlined
     pub fn write_u8(&mut self, address: u32, value: u8) -> Result<()> {
+        if address == gx::PORT {
+            return self.write_io_u8(address, value);
+        }
         let (buf, off) = self.region_mut(address).context("Invalid memory address")?;
         *buf.get_mut(off).context("Memory write out of bounds")? = value;
         Ok(())
@@ -376,6 +403,17 @@ impl MemoryManager {
     /// ```
     #[inline] // Hot path - may be inlined
     pub fn write_u16(&mut self, address: u32, value: u16) -> Result<()> {
+        match address {
+            gx::PORT => {
+                self.gx.write(&value.to_be_bytes(), &self.ram);
+                return Ok(());
+            }
+            gx::PE_CONTROL => {
+                self.gx.write_control(value);
+                return Ok(());
+            }
+            _ => {}
+        }
         if (dsp::BASE..=dsp::BASE + 0x3A).contains(&address) && address & 1 == 0 {
             let base = (dsp::BASE - 0xCC00_0000) as usize;
             return self.dsp.write_halfword(
@@ -451,6 +489,10 @@ impl MemoryManager {
     /// ```
     #[inline] // Hot path - may be inlined
     pub fn write_u64(&mut self, address: u32, value: u64) -> Result<()> {
+        if address == gx::PORT {
+            self.gx.write(&value.to_be_bytes(), &self.ram);
+            return Ok(());
+        }
         let (buf, off) = self.region_mut(address).context("Invalid memory address")?;
         if off + 8 > buf.len() {
             anyhow::bail!("Memory write out of bounds");
@@ -617,6 +659,48 @@ impl Default for MemoryManager {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gx_fifo_decodes_mixed_widths() -> anyhow::Result<()> {
+        use super::{gx, MemoryManager};
+        let mut memory = MemoryManager::new();
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        memory.attach_gx_output(send);
+
+        memory.write_u8(gx::PORT, 0x61)?;
+        memory.write_u16(gx::PORT, 0x4f12)?;
+        memory.write_u64(gx::PORT, 0x3456_6145_0000_0200)?;
+        let batch = receive.try_recv()?;
+        assert!(matches!(batch.as_slice(), [gx::Command::Bp(0x4f, 0x123456), gx::Command::Bp(0x45, 2)]));
+        Ok(())
+    }
+
+    #[test]
+    fn gx_finish_interrupt_is_masked_and_acknowledged() -> anyhow::Result<()> {
+        use super::{gx, video, MemoryManager};
+        let mut memory = MemoryManager::new();
+        let now = std::time::Duration::ZERO;
+        memory.write_u32(video::PI_MASK, 0x400)?;
+        memory.write_u16(gx::PE_CONTROL, 2)?;
+        // Direct RGBA8 color plus one matrix index gives a five-byte vertex.
+        for (address, value) in [(0x50, 0x2001), (0x70, 5 << 14)] {
+            memory.write_u16(gx::PORT, 0x0800 | address)?;
+            memory.write_u32(gx::PORT, value)?;
+        }
+        memory.write_u64(gx::PORT, 0x9000_0161_4500_0002)?;
+        assert!(!memory.external_interrupt_pending(now)?);
+
+        memory.write_u16(gx::PE_CONTROL, 0)?;
+        memory.write_u8(gx::PORT, 0x61)?;
+        memory.write_u32(gx::PORT, 0x4500_0002)?;
+        assert_eq!(memory.read_u32(video::PI_CAUSE)? & 0x400, 0);
+        memory.write_u16(gx::PE_CONTROL, 2)?;
+        assert_eq!(memory.read_u32(video::PI_CAUSE)? & 0x400, 0x400);
+        assert!(memory.external_interrupt_pending(now)?);
+        memory.write_u16(gx::PE_CONTROL, 10)?;
+        assert_eq!(memory.read_u16(gx::PE_CONTROL)?, 2);
+        assert!(!memory.external_interrupt_pending(now)?);
+        Ok(())
+    }
     use super::*;
 
     #[test]

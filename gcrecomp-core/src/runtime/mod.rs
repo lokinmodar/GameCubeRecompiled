@@ -3,6 +3,7 @@ pub mod calling;
 pub mod context;
 mod dsp;
 mod exi;
+pub mod gx;
 pub mod memory;
 pub mod sdk;
 mod video;
