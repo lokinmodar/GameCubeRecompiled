@@ -975,12 +975,17 @@ impl CodeGenerator {
             _ => anyhow::bail!("Second operand must be a register"),
         };
 
-        // Handle different compare types (cmpwi, cmplwi, cmpw, cmplw)
+        let is_unsigned = match inst.instruction.opcode {
+            10 => true, // cmplwi
+            31 => (inst.raw >> 1) & 1023 == 32, // cmplw
+            _ => false,
+        };
         let compare_value = if inst.instruction.operands.len() > 2 {
             match &inst.instruction.operands[2] {
                 Operand::Register(rb) => {
                     format!("ctx.get_register({})", rb)
                 }
+                Operand::Immediate(i) if is_unsigned => format!("{}u32", *i as u16),
                 Operand::Immediate(i) => {
                     let val = *i as i32;
                     format!("{}i32", val)
@@ -990,9 +995,6 @@ impl CodeGenerator {
         } else {
             "0i32".to_string()
         };
-
-        // Determine if unsigned comparison (cmplwi, cmplw)
-        let is_unsigned = inst.instruction.opcode == 10; // cmplwi
 
         code.push_str(&self.indent());
         code.push_str(&format!(
@@ -1029,7 +1031,7 @@ impl CodeGenerator {
         code.push_str(&self.indent());
         code.push_str("};\n");
         code.push_str(&self.indent());
-        code.push_str(&format!("ctx.set_cr_field({}, cr_field);\n", bf));
+        code.push_str(&format!("ctx.set_cr_field({}, cr_field | (ctx.xer >> 31) as u8);\n", bf));
 
         Ok(code)
     }

@@ -285,6 +285,21 @@ fn emits_record_forms_for_boot_loops() {
 }
 
 #[test]
+fn emits_unsigned_immediate_and_register_comparisons() {
+    let code = gen(&[
+        0x2800_ffff, // cmplwi r0,0xffff
+        0x2c03_ffff, // cmpwi r3,-1
+        0x7c84_2840, // cmplw cr1,r4,r5
+        0x4e80_0020,
+    ]);
+    assert!(code.contains("let rb_val = 65535u32 as u32"), "{code}");
+    assert!(code.contains("let rb_val = -1i32 as i32"), "{code}");
+    assert!(code.contains("let ra_val = ctx.get_register(4) as u32"), "{code}");
+    assert!(code.contains("let rb_val = ctx.get_register(5) as u32"), "{code}");
+    assert!(code.contains("ctx.set_cr_field(1, cr_field | (ctx.xer >> 31) as u8)"));
+}
+
+#[test]
 fn emits_powerpc_carry_chains() {
     let code = gen(&[
         0x7d1a_2010, // subfc r8,r26,r4
