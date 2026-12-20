@@ -48,6 +48,32 @@ fn discover(image: &[u8]) -> Vec<(u32, u32, usize)> {
 }
 
 #[test]
+fn preserves_shared_compiler_register_transfer_suffixes() {
+    let calls = [
+        branch(LOW, HIGH, true),
+        branch(LOW + 4, HIGH + 4, true),
+        branch(LOW + 8, HIGH + 16, true),
+        branch(LOW + 12, HIGH + 24, true),
+        BLR,
+    ];
+    let transfers = [
+        0x93AB_FFF4, 0x93CB_FFF8, 0x93EB_FFFC, BLR, // stw r29..r31 with r11
+        0x83AB_FFF4, 0x83CB_FFF8, 0x83EB_FFFC, BLR, // lwz r29..r31 with r11
+    ];
+    let image = fixture(LOW, &[(LOW, &calls), (HIGH, &transfers)], &[]);
+    assert_eq!(
+        discover(&image),
+        [
+            (LOW, 20, 5),
+            (HIGH, 16, 4),
+            (HIGH + 4, 12, 3),
+            (HIGH + 16, 16, 4),
+            (HIGH + 24, 8, 2),
+        ]
+    );
+}
+
+#[test]
 fn discovers_call_before_entry() {
     let image = fixture(
         HIGH,

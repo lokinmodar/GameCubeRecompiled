@@ -170,6 +170,18 @@ pub(super) fn discover(dol: &DolFile, instructions: &[DecodedInstruction]) -> Ve
             window,
         };
         for (i, &start) in local.iter().enumerate() {
+            if let Some(end) = register_transfer_suffix(start, &words, finder.window.end) {
+                finder.accept(
+                    start,
+                    Walk {
+                        words: (start..end).step_by(4).collect(),
+                        returned: true,
+                        ..Walk::default()
+                    },
+                    &mut functions,
+                );
+                continue;
+            }
             let end = local.get(i + 1).copied().unwrap_or(finder.window.end);
             finder.accept(start, finder.walk(start, end, false), &mut functions);
         }
@@ -218,6 +230,34 @@ pub(super) fn discover(dol: &DolFile, instructions: &[DecodedInstruction]) -> Ve
     }
     functions.truncate(max_functions);
     functions
+}
+
+/// Compiler save and restore thunks expose one callable entry per register.
+/// All entries run the remaining transfers through r31, then return.
+fn register_transfer_suffix(start: u32, words: &HashMap<u32, u32>, limit: u32) -> Option<u32> {
+    fn transfer(opcode: u32, register: u32) -> u32 {
+        let displacement = (register as i16 - 32) * 4;
+        opcode << 26 | register << 21 | 11 << 16 | u32::from(displacement as u16)
+    }
+
+    let first = *words.get(&start)?;
+    let opcode = first >> 26;
+    let register = (first >> 21) & 31;
+    if !matches!(opcode, 32 | 36) || register < 14 || first != transfer(opcode, register) {
+        return None;
+    }
+    // The last entries have short bodies. Require a preceding transfer or at
+    // least three remaining transfers to distinguish them from ordinary leaves.
+    if register > 29 && words.get(&start.checked_sub(4)?) != Some(&transfer(opcode, register - 1)) {
+        return None;
+    }
+    for reg in register..=31 {
+        if words.get(&start.checked_add((reg - register) * 4)?) != Some(&transfer(opcode, reg)) {
+            return None;
+        }
+    }
+    let end = start.checked_add((33 - register) * 4)?;
+    (end <= limit && *words.get(&(end - 4))? == BLR).then_some(end)
 }
 
 fn exception_dispatch_target(
