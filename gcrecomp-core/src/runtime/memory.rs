@@ -7,7 +7,7 @@
 //! GameCube uses a flat memory model with the following regions:
 //! - **0x80000000 - 0x817FFFFF**: Main RAM (24MB)
 //! - **0xCC000000 - 0xCFFFFFFF**: ARAM (16MB audio RAM)
-//! - **0x80000000 - 0x807FFFFF**: Locked cache (8MB, overlaps with main RAM)
+//! - **0xE0000000 - 0xE0003FFF**: Gekko locked cache scratchpad (16 KiB)
 //!
 //! # Memory Optimizations
 //! - All hot-path functions use `#[inline(always)]` for address translation
@@ -26,6 +26,9 @@ use super::gx;
 use super::video::{self, VideoInterrupts};
 use anyhow::{Context, Result};
 
+const LOCKED_CACHE_BASE: u32 = 0xE000_0000;
+const LOCKED_CACHE_SIZE: usize = 16 * 1024;
+
 /// Memory manager for GameCube memory operations.
 ///
 /// # Memory Layout
@@ -38,6 +41,7 @@ use anyhow::{Context, Result};
 pub struct MemoryManager {
     /// Main RAM (24MB)
     ram: Vec<u8>,
+    locked_cache: Vec<u8>,
     /// I/O registers (hardware register space: 0xCC000000-0xCC00FFFF)
     io_regs: Vec<u8>,
     exi: ExpansionInterface,
@@ -64,6 +68,7 @@ impl MemoryManager {
         const IO_SIZE: usize = 0x10000usize; // 64KB I/O register space
         Self {
             ram: vec![0u8; RAM_SIZE],
+            locked_cache: vec![0; LOCKED_CACHE_SIZE],
             io_regs: vec![0u8; IO_SIZE],
             exi: ExpansionInterface::new(),
             dsp: DspInterface::default(),
@@ -111,6 +116,8 @@ impl MemoryManager {
             Some((&self.ram, off))
         } else if (0xCC000000..=0xCC00FFFF).contains(&address) {
             Some((&self.io_regs, (address - 0xCC000000) as usize))
+        } else if let Some(offset) = Self::locked_cache_offset(address) {
+            Some((&self.locked_cache, offset))
         } else {
             None
         }
@@ -122,9 +129,16 @@ impl MemoryManager {
             Some((&mut self.ram, off))
         } else if (0xCC000000..=0xCC00FFFF).contains(&address) {
             Some((&mut self.io_regs, (address - 0xCC000000) as usize))
+        } else if let Some(offset) = Self::locked_cache_offset(address) {
+            Some((&mut self.locked_cache, offset))
         } else {
             None
         }
+    }
+
+    fn locked_cache_offset(address: u32) -> Option<usize> {
+        let offset = address.wrapping_sub(LOCKED_CACHE_BASE) as usize;
+        (offset < LOCKED_CACHE_SIZE).then_some(offset)
     }
 
     /// Read a byte from I/O register space (0xCC000000-0xCC00FFFF).
@@ -660,6 +674,21 @@ impl Default for MemoryManager {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn locked_cache_is_a_bounded_scratchpad() -> anyhow::Result<()> {
+        use super::{MemoryManager, LOCKED_CACHE_BASE, LOCKED_CACHE_SIZE};
+        let mut memory = MemoryManager::new();
+        let end = LOCKED_CACHE_BASE + LOCKED_CACHE_SIZE as u32;
+        memory.write_u64(LOCKED_CACHE_BASE, 0x3f80_0000_0000_0000)?;
+        assert_eq!(memory.read_u32(LOCKED_CACHE_BASE)?, 0x3f80_0000);
+        assert_eq!(memory.read_u32(0x8000_0000)?, 0);
+        memory.write_u8(end - 1, 0xa5)?;
+        assert_eq!(memory.read_u8(end - 1)?, 0xa5);
+        assert!(memory.write_u16(end - 1, 0).is_err());
+        assert!(memory.read_u8(end).is_err());
+        Ok(())
+    }
+
     #[test]
     fn quantized_matrix_writes_complete_xf_before_draw_done() -> anyhow::Result<()> {
         use super::{gx, MemoryManager};
