@@ -1,0 +1,20 @@
+---
+name: pso-version-study
+description: Compare local GameCube PSO DOL revisions and pinned disc data, investigate version-specific gameplay changes, and prepare a Ghidra project without opening the symbol-map dialog. Use for PSO revision evidence and reproducible local binary studies.
+---
+
+# Estudo de versões de PSO para GameCube
+
+- Use ID de seis caracteres e revisão do cabeçalho juntos. `GPOE8P` identifica três revisões nos discos estudados. Para a EUA v1.00, a pasta de estudo é `GPOE8P-r00`. Identifique as duas entradas por hash e mantenha imagens, binários e projetos de análise em saídas locais ignoradas ou fora do checkout.
+- Use DTK `vfs cp --no-decompress` para copiar executáveis selecionados de uma ISO autorizada. Mantenha o caminho de disco no inventário, com as colunas TSV `path`, `size_bytes` e `disc_offset`. Compare o conteúdo extraído com a faixa de origem quando registrar a proveniência.
+- Use [compare_dols.py](scripts/compare_dols.py) para comparar seções declaradas e faixas explícitas de código. A opção repetível `--range LEFT:RIGHT:LENGTH` exige endereços e tamanho alinhados. O contador de deslocamentos cobre apenas saltos diretos relativos PowerPC que preservam opcode e flags. A correspondência de bytes com esses deslocamentos ignorados pede confirmação dos destinos e dos chamadores antes de transferir um nome.
+- Para localizar funções equivalentes nas revisões, exporte a tabela da candidata com [ExportDolFunctions.java](scripts/ExportDolFunctions.java). Use um projeto Ghidra já analisado e passe um novo caminho TSV ao script. Em headless, acrescente `-readOnly -noanalysis -scriptPath PASTA_DOS_SCRIPTS -postScript ExportDolFunctions.java FUNCOES.tsv` ao comando que abre o DOL.
+- Rode [find_dol_functions.py](scripts/find_dol_functions.py) com o DOL de referência, o DOL candidato e o TSV. Passe `--anchor ADDRESS:SIZE` para cada símbolo da referência. A busca classifica corpos contíguos de mesmo tamanho pela quantidade de instruções alteradas após descontar deslocamentos de saltos relativos diretos e inclui empates no limite. Para funções curtas ou com mudança de tamanho, confirme a correspondência pelos chamadores, pelos destinos e pelas referências a dados.
+- Use [compare_disc_data.py](scripts/compare_disc_data.py) com o manifesto base e a ISO GameCube da candidata. Identifique a candidata com `--id` e `--revision`. Rode na própria revisão base para conferir todos os hashes fixados. Os offsets vêm da tabela de arquivos da própria ISO. O script lê bytes brutos e relata estados `identical`, `different` e `missing`.
+- Use [import_dol_ghidra.ps1](scripts/import_dol_ghidra.ps1) no Windows com Ghidra e GameCubeLoader instalados. Passe `-Dol`, `-GhidraHome`, um novo `-OutputDirectory` e `-JavaHome` quando necessário. `-ImportOnly` verifica o loader sem autoanálise. O mapa vazio ao lado da cópia temporária evita o diálogo do GameCubeLoader 12.2. No REA, verifique a disponibilidade para DOL no host antes de usar o provedor. REA 7.2.0 restringe o adaptador DOL a POSIX.
+- Use [read_quest_catalogs.py](scripts/read_quest_catalogs.py) depois de localizar os endereços das tabelas. Passe `--offline ADDRESS` para uma lista com sentinela e `--stages ADDRESS:COUNT` para uma lista de fases. Cruze a tabela com a regra do frontend e o inventário do disco antes de concluir que a opção é oferecida.
+- Para atribuição de patches de gameplay, compare o original limpo, o backup intermediário e a cópia modificada. Registre ao menos o hash, a seção, o offset e o endereço de cada achado. Cruze com a variante publicada e o README. Use inspeção estática genérica ou REA quando o formato for aceito. Preserve atribuições não confirmadas como hipóteses.
+
+- Para reproduzir menus no Dolphin com dois controles, use o [fluxo DSU de validação](references/dolphin-dsu.md) com perfis de teste, log de pulsos e capturas.
+
+Os scripts não dependem de um caminho fixo da coleção. Guarde imagens, binários, projetos de análise e resultados fora do material versionado.
