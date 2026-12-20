@@ -12,8 +12,11 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+const EXPORT_SCRIPT: &str = include_str!("../../../scripts/ghidra_export.py");
 
 pub struct GhidraAnalysis {
     pub functions: Vec<FunctionInfo>,
@@ -27,6 +30,9 @@ pub struct FunctionInfo {
     pub address: u32,
     pub name: String,
     pub size: u32,
+    /// Exact byte intervals, with exclusive ends. Absent in older exports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_ranges: Option<Vec<Range<u32>>>,
     pub calling_convention: String,
     pub parameters: Vec<ParameterInfo>,
     pub return_type: Option<String>,
@@ -343,79 +349,54 @@ impl GhidraAnalysis {
     }
 
     fn analyze_headless(dol_path: &str) -> Result<Self> {
-        let dol_path = Path::new(dol_path);
-        let project_name = dol_path
-            .file_stem()
-            .and_then(|s| s.to_str())
+        let dol_path = Path::new(dol_path)
+            .canonicalize()
             .context("Invalid DOL path")?;
-
-        // Create a temporary project directory
-        let project_dir = std::env::temp_dir().join(format!("gcrecomp_{}", project_name));
-        std::fs::create_dir_all(&project_dir)?;
-
-        // Export directory for Ghidra script output
-        let export_dir = project_dir.join("export");
+        let project_dir = tempfile::Builder::new()
+            .prefix("gcrecomp-ghidra-")
+            .tempdir()?;
+        let project_name = "gcrecomp";
+        let export_dir = project_dir.path().join("export");
         std::fs::create_dir_all(&export_dir)?;
-        std::env::set_var("GHIDRA_EXPORT_DIR", &export_dir);
 
-        // Find Ghidra installation
         let ghidra_path = find_ghidra()?;
-        let analyze_headless = ghidra_path.join("support").join("analyzeHeadless");
-        let script_path = find_or_create_export_script(&ghidra_path)?;
+        let script_name = "ghidra_export.py";
+        std::fs::write(project_dir.path().join(script_name), EXPORT_SCRIPT)?;
 
-        // Step 1: Import and analyze
-        log::info!("Importing DOL file into Ghidra...");
-        let import_output = Command::new(&analyze_headless)
-            .arg(&project_dir)
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let result = Command::new(python)
+            .args([
+                "-X",
+                "utf8",
+                "-m",
+                "pyghidra.ghidra_launch",
+                "--install-dir",
+            ])
+            .arg(ghidra_path)
+            .arg("ghidra.app.util.headless.AnalyzeHeadless")
+            .arg(project_dir.path())
             .arg(project_name)
             .arg("-import")
             .arg(dol_path)
-            .arg("-processor")
-            .arg("PowerPC:BE:32:default")
-            .arg("-analysis")
-            .output()
-            .context("Failed to run Ghidra import")?;
-
-        if !import_output.status.success() {
-            let stderr = String::from_utf8_lossy(&import_output.stderr);
-            log::warn!("Ghidra import warnings: {}", stderr);
-        }
-
-        // Step 2: Run export script
-        log::info!("Running Ghidra export script...");
-        let script_dir = script_path
-            .parent()
-            .context("Script path has no parent directory")?;
-        let script_name = script_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .context("Invalid script filename")?;
-
-        let script_output = Command::new(&analyze_headless)
-            .arg(&project_dir)
-            .arg(project_name)
-            .arg("-process")
             .arg("-scriptPath")
-            .arg(script_dir)
-            .arg("-script")
+            .arg(project_dir.path())
+            .arg("-postScript")
             .arg(script_name)
-            .arg("-deleteProject")
+            .env("GHIDRA_EXPORT_DIR", &export_dir)
+            .env("GHIDRA_EXPORT_METADATA_ONLY", "1")
             .output()
-            .context("Failed to run Ghidra export script")?;
-
-        if !script_output.status.success() {
-            let stderr = String::from_utf8_lossy(&script_output.stderr);
-            log::warn!("Ghidra script warnings: {}", stderr);
-        }
-
-        // Step 3: Parse exported data
-        log::info!("Parsing exported data...");
+            .context("Failed to launch PyGhidra headless")?;
+        anyhow::ensure!(
+            result.status.success() && export_dir.join("functions.json").is_file(),
+            "Ghidra analysis/export failed ({}): {}\n{}",
+            result.status,
+            String::from_utf8_lossy(&result.stderr),
+            String::from_utf8_lossy(&result.stdout)
+        );
         let functions = parse_functions_json(&export_dir)?;
         let symbols = parse_symbols_json(&export_dir)?;
         let decompiled_code = parse_decompiled_json(&export_dir)?;
-        let instructions = extract_instructions(&project_dir, project_name)?;
-
-        // Note: Cleanup is handled by -deleteProject flag in script execution
+        let instructions = extract_instructions(project_dir.path(), project_name)?;
 
         Ok(Self {
             functions,
@@ -428,7 +409,13 @@ impl GhidraAnalysis {
     pub fn get_function_at_address(&self, address: u32) -> Option<&FunctionInfo> {
         self.functions
             .iter()
-            .find(|f| f.address <= address && address < f.address + f.size)
+            .find(|f| f.address == address)
+            .or_else(|| {
+                self.functions.iter().find(|f| match &f.body_ranges {
+                    Some(ranges) => ranges.iter().any(|range| range.contains(&address)),
+                    None => f.address <= address && address < f.address.saturating_add(f.size),
+                })
+            })
     }
 }
 
@@ -471,7 +458,7 @@ fn find_ghidra() -> Result<std::path::PathBuf> {
 
     for path in all_paths {
         let ghidra_path = Path::new(&path);
-        if ghidra_path.join("support").join("analyzeHeadless").exists() {
+        if has_headless(ghidra_path) {
             return Ok(ghidra_path.to_path_buf());
         }
     }
@@ -479,6 +466,11 @@ fn find_ghidra() -> Result<std::path::PathBuf> {
     // Ghidra not found — download automatically
     log::info!("Ghidra not found locally. Downloading automatically...");
     download_and_install_ghidra()
+}
+
+fn has_headless(path: &Path) -> bool {
+    let support = path.join("support");
+    support.join("analyzeHeadless").is_file() || support.join("analyzeHeadless.bat").is_file()
 }
 
 /// Get the Ghidra download URL by querying the GitHub releases API.
@@ -608,7 +600,7 @@ fn download_and_install_ghidra() -> Result<PathBuf> {
     std::env::set_var("GHIDRA_INSTALL_DIR", &ghidra_dir);
 
     // Verify the installation
-    if ghidra_dir.join("support").join("analyzeHeadless").exists() {
+    if has_headless(&ghidra_dir) {
         log::info!("Ghidra installed successfully at: {}", ghidra_dir.display());
         Ok(ghidra_dir)
     } else {
@@ -637,9 +629,7 @@ fn find_or_create_export_script(ghidra_path: &Path) -> Result<PathBuf> {
     }
 
     // Create the script if it doesn't exist
-    let script_content = include_str!("../../scripts/ghidra_export.py");
-    std::fs::write(&script_path, script_content)
-        .context("Failed to create Ghidra export script")?;
+    std::fs::write(&script_path, EXPORT_SCRIPT).context("Failed to create Ghidra export script")?;
 
     Ok(script_path)
 }
@@ -691,66 +681,89 @@ fn parse_functions_json(export_dir: &Path) -> Result<Vec<FunctionInfo>> {
 
     let mut functions = Vec::new();
     for func in raw_functions {
-        let address_str = func["address"]
-            .as_str()
-            .context("Missing address in function")?;
-        let address = parse_address(address_str)?;
-
-        let parameters: Vec<ParameterInfo> = func["parameters"]
-            .as_array()
-            .unwrap_or(&vec![])
-            .iter()
-            .map(|p| ParameterInfo {
-                name: p["name"].as_str().unwrap_or("").to_string(),
-                param_type: p["type"].as_str().unwrap_or("u32").to_string(),
-                offset: p["offset"].as_i64().map(|o| o as i32),
-            })
-            .collect();
-
-        let local_vars: Vec<LocalVariableInfo> = func["local_variables"]
-            .as_array()
-            .unwrap_or(&vec![])
-            .iter()
-            .map(|v| LocalVariableInfo {
-                name: v["name"].as_str().unwrap_or("").to_string(),
-                var_type: v["type"].as_str().unwrap_or("u32").to_string(),
-                offset: v["offset"].as_i64().unwrap_or(0) as i32,
-                address: v["address"].as_str().unwrap_or("").to_string(),
-            })
-            .collect();
-
-        let basic_blocks: Vec<BasicBlockInfo> = func["basic_blocks"]
-            .as_array()
-            .unwrap_or(&vec![])
-            .iter()
-            .map(|b| BasicBlockInfo {
-                address: b["address"].as_str().unwrap_or("").to_string(),
-                size: b["size"].as_u64().unwrap_or(0) as u32,
-                instructions: b["instructions"]
-                    .as_array()
-                    .unwrap_or(&vec![])
-                    .iter()
-                    .map(|i| i.as_str().unwrap_or("").to_string())
-                    .collect(),
-            })
-            .collect();
-
-        functions.push(FunctionInfo {
-            address,
-            name: func["name"].as_str().unwrap_or("unknown").to_string(),
-            size: func["size"].as_u64().unwrap_or(0) as u32,
-            calling_convention: func["calling_convention"]
-                .as_str()
-                .unwrap_or("default")
-                .to_string(),
-            parameters,
-            return_type: func["return_type"].as_str().map(|s| s.to_string()),
-            local_variables: local_vars,
-            basic_blocks,
-        });
+        functions.push(parse_function(&func)?);
     }
 
     Ok(functions)
+}
+
+fn parse_function(func: &serde_json::Value) -> Result<FunctionInfo> {
+    let address_str = func["address"]
+        .as_str()
+        .context("Missing address in function")?;
+    let address = parse_address(address_str)?;
+    let body_ranges = func
+        .get("body_ranges")
+        .map(|value| parse_body_ranges(value, address))
+        .transpose()?;
+
+    let parameters: Vec<ParameterInfo> = func["parameters"]
+        .as_array()
+        .unwrap_or(&vec![])
+        .iter()
+        .map(|p| ParameterInfo {
+            name: p["name"].as_str().unwrap_or("").to_string(),
+            param_type: p["type"].as_str().unwrap_or("u32").to_string(),
+            offset: p["offset"].as_i64().map(|o| o as i32),
+        })
+        .collect();
+
+    let local_vars: Vec<LocalVariableInfo> = func["local_variables"]
+        .as_array()
+        .unwrap_or(&vec![])
+        .iter()
+        .map(|v| LocalVariableInfo {
+            name: v["name"].as_str().unwrap_or("").to_string(),
+            var_type: v["type"].as_str().unwrap_or("u32").to_string(),
+            offset: v["offset"].as_i64().unwrap_or(0) as i32,
+            address: v["address"].as_str().unwrap_or("").to_string(),
+        })
+        .collect();
+
+    let basic_blocks: Vec<BasicBlockInfo> = func["basic_blocks"]
+        .as_array()
+        .unwrap_or(&vec![])
+        .iter()
+        .map(|b| BasicBlockInfo {
+            address: b["address"].as_str().unwrap_or("").to_string(),
+            size: b["size"].as_u64().unwrap_or(0) as u32,
+            instructions: b["instructions"]
+                .as_array()
+                .unwrap_or(&vec![])
+                .iter()
+                .map(|i| i.as_str().unwrap_or("").to_string())
+                .collect(),
+        })
+        .collect();
+
+    Ok(FunctionInfo {
+        address,
+        name: func["name"].as_str().unwrap_or("unknown").to_string(),
+        size: func["size"].as_u64().unwrap_or(0) as u32,
+        body_ranges,
+        calling_convention: func["calling_convention"]
+            .as_str()
+            .unwrap_or("default")
+            .to_string(),
+        parameters,
+        return_type: func["return_type"].as_str().map(|s| s.to_string()),
+        local_variables: local_vars,
+        basic_blocks,
+    })
+}
+
+fn parse_body_ranges(value: &serde_json::Value, entry: u32) -> Result<Vec<Range<u32>>> {
+    let ranges: Vec<Range<u32>> = serde_json::from_value(value.clone())
+        .with_context(|| format!("Invalid body ranges for {entry:#010x}"))?;
+    anyhow::ensure!(
+        ranges
+            .iter()
+            .all(|range| range.start & 3 == 0 && range.end & 3 == 0 && range.start < range.end)
+            && ranges.windows(2).all(|pair| pair[0].end <= pair[1].start)
+            && ranges.iter().any(|range| range.contains(&entry)),
+        "Invalid body ranges for {entry:#010x}"
+    );
+    Ok(ranges)
 }
 
 fn parse_symbols_json(export_dir: &Path) -> Result<Vec<SymbolInfo>> {
@@ -835,4 +848,56 @@ fn parse_address(addr_str: &str) -> Result<u32> {
     u32::from_str_radix(cleaned, 16)
         .or_else(|_| cleaned.parse::<u32>())
         .context(format!("Failed to parse address: {}", addr_str))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn ghidra_body_ranges_keep_holes_and_earlier_blocks() {
+        let function = parse_function(&json!({
+            "address": "80004010", "size": 16,
+            "body_ranges": [
+                {"start": 0x80004000u32, "end": 0x80004008u32},
+                {"start": 0x80004010u32, "end": 0x80004018u32}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(function.size, 16);
+        assert_eq!(
+            function.body_ranges.as_deref(),
+            Some(&[0x80004000..0x80004008, 0x80004010..0x80004018][..])
+        );
+        let analysis = GhidraAnalysis {
+            functions: vec![function],
+            symbols: vec![],
+            decompiled_code: HashMap::new(),
+            instructions: HashMap::new(),
+        };
+        assert!(analysis.get_function_at_address(0x80004000).is_some());
+        assert!(analysis.get_function_at_address(0x80004008).is_none());
+        assert!(analysis.get_function_at_address(0x80004014).is_some());
+    }
+
+    #[test]
+    fn ghidra_body_ranges_reject_invalid_bodies_and_accept_legacy() {
+        let entry = "80004010";
+        let function = parse_function(&json!({"address": entry, "size": 16})).unwrap();
+        assert_eq!(function.body_ranges, None);
+        assert_eq!(function.size, 16);
+        for ranges in [
+            json!([]),
+            json!([{"start": 0x80004010u32, "end": 0x80004010u32}]),
+            json!([{"start": 0x80004010u32, "end": 0x80004017u32}]),
+            json!([{"start": 0x80004008u32, "end": 0x80004010u32}]),
+            json!([{"start": 0x80004010u32, "end": 0x80004018u32},
+                   {"start": 0x80004000u32, "end": 0x80004008u32}]),
+            json!([{"start": 0x80004000u32, "end": 0x80004018u32},
+                   {"start": 0x80004010u32, "end": 0x80004020u32}]),
+        ] {
+            assert!(parse_function(&json!({"address": entry, "body_ranges": ranges})).is_err());
+        }
+    }
 }

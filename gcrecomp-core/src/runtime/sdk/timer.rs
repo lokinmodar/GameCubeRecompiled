@@ -1,5 +1,9 @@
 use std::time::Instant;
 
+pub(in crate::runtime) fn timebase_ticks(elapsed: std::time::Duration) -> u64 {
+    (elapsed.as_nanos() * u128::from(OsTimer::TIMEBASE_FREQ) / 1_000_000_000) as u64
+}
+
 /// GameCube timer emulation.
 ///
 /// The GameCube timebase runs at 1/4 of the bus clock:
@@ -35,10 +39,7 @@ impl OsTimer {
 
     /// Get the full 64-bit timebase counter (OSGetTime).
     pub fn get_time(&self) -> u64 {
-        let elapsed = self.start.elapsed();
-        let nanos = elapsed.as_nanos() as u64;
-        // Convert nanoseconds to timebase ticks: ticks = nanos * freq / 1_000_000_000
-        nanos.wrapping_mul(Self::TIMEBASE_FREQ) / 1_000_000_000
+        timebase_ticks(self.start.elapsed())
     }
 
     /// Compute tick difference (handles 32-bit wrap).

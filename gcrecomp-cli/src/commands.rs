@@ -24,7 +24,7 @@ pub fn analyze_dol(dol_file: &Path, _use_reoxide: bool) -> Result<()> {
     // Decode + discover + enrich (no Ghidra / external tool required).
     let (facts, report) = RecompilationPipeline::analyze(&dol).context("Analysis failed")?;
 
-    println!("\nAnalysis complete (naive discovery + enrichment):");
+    println!("\nAnalysis complete (native discovery + enrichment):");
     println!("  Functions:            {}", report.functions);
     println!("  Leaf functions:       {}", report.leaf_functions);
     println!("  Functions with loops: {}", report.functions_with_loops);

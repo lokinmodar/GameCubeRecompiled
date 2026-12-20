@@ -6,10 +6,8 @@ Run this script in Ghidra to export analysis data to JSON
 
 import json
 import os
-from ghidra.program.model.listing import FunctionManager
-from ghidra.program.model.symbol import SymbolTable
-from ghidra.program.model.address import AddressSet
-from ghidra.program.model.lang import OperandType
+from ghidra.program.model.symbol import SymbolType
+from ghidra.app.decompiler import DecompInterface
 
 def export_functions():
     """Export all function information"""
@@ -21,7 +19,6 @@ def export_functions():
         body = func.getBody()
         
         # Get function signature
-        signature = func.getSignature()
         calling_convention = func.getCallingConvention()
         if calling_convention:
             calling_convention = calling_convention.getName()
@@ -35,7 +32,7 @@ def export_functions():
             parameters.append({
                 "name": param.getName(),
                 "type": str(param_type),
-                "offset": param.getStackOffset(),
+                "offset": param.getStackOffset() if param.isStackVariable() else None,
             })
         
         # Get return type
@@ -48,19 +45,17 @@ def export_functions():
             local_vars.append({
                 "name": var.getName(),
                 "type": str(var.getDataType()),
-                "offset": var.getStackOffset(),
+                "offset": var.getStackOffset() if var.isStackVariable() else 0,
                 "address": str(var.getMinAddress()),
             })
         
-        # Get basic blocks
-        basic_blocks = []
-        for block in func.getBody().getBlocks():
-            block_start = block.getStart()
-            block_end = block.getEnd()
-            basic_blocks.append({
-                "address": str(block_start),
-                "size": block_end.subtract(block_start) + 1,
-                "instructions": [str(addr) for addr in block.getAddresses(True)],
+        # Address-set ranges are byte intervals. They may be discontinuous
+        # and may contain shared blocks below the function entry point.
+        body_ranges = []
+        for interval in body.getAddressRanges():
+            body_ranges.append({
+                "start": int(interval.getMinAddress().getOffset()),
+                "end": int(interval.getMaxAddress().getOffset()) + 1,
             })
         
         functions.append({
@@ -71,7 +66,7 @@ def export_functions():
             "parameters": parameters,
             "return_type": return_type_str,
             "local_variables": local_vars,
-            "basic_blocks": basic_blocks,
+            "body_ranges": body_ranges,
         })
     
     return functions
@@ -87,11 +82,12 @@ def export_symbols():
             continue
         
         symbol_type = "Unknown"
-        if symbol.isFunction():
+        kind = symbol.getSymbolType()
+        if kind == SymbolType.FUNCTION:
             symbol_type = "Function"
-        elif symbol.isVariable():
+        elif kind in (SymbolType.PARAMETER, SymbolType.LOCAL_VAR, SymbolType.GLOBAL_VAR):
             symbol_type = "Data"
-        elif symbol.isLabel():
+        elif kind == SymbolType.LABEL:
             symbol_type = "Label"
         
         symbols.append({
@@ -107,7 +103,7 @@ def export_decompiled_code():
     """Export decompiled C code for functions"""
     decompiled = {}
     func_manager = currentProgram.getFunctionManager()
-    decompiler = ghidra.app.decompiler.DecompInterface()
+    decompiler = DecompInterface()
     decompiler.openProgram(currentProgram)
     
     for func in func_manager.getFunctions(True):
@@ -125,7 +121,8 @@ def export_decompiled_code():
 def main():
     """Main export function"""
     output_dir = os.getenv("GHIDRA_EXPORT_DIR", "/tmp/ghidra_export")
-    os.makedirs(output_dir, exist_ok=True)
+    if not os.path.isdir(output_dir):
+        os.makedirs(output_dir)
     
     print("Exporting functions...")
     functions = export_functions()
@@ -137,8 +134,10 @@ def main():
     with open(os.path.join(output_dir, "symbols.json"), "w") as f:
         json.dump(symbols, f, indent=2)
     
-    print("Exporting decompiled code...")
-    decompiled = export_decompiled_code()
+    decompiled = {}
+    if os.getenv("GHIDRA_EXPORT_METADATA_ONLY") != "1":
+        print("Exporting decompiled code...")
+        decompiled = export_decompiled_code()
     with open(os.path.join(output_dir, "decompiled.json"), "w") as f:
         json.dump(decompiled, f, indent=2)
     

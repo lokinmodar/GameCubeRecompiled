@@ -176,8 +176,8 @@ impl Instruction {
                 )
             }
 
-            // Opcode 15: Subtract from immediate (subfic)
-            // Format: subfic RT, RA, SI
+            // Opcode 15: Add immediate shifted (addis)
+            // Format: addis RT, RA, SI
             15 => {
                 let rt: u8 = ((word >> 21) & 0x1F) as u8;
                 let ra: u8 = ((word >> 16) & 0x1F) as u8;
@@ -787,9 +787,8 @@ impl Instruction {
 
             // Opcode 11: Compare word immediate (cmpwi) - already implemented above
 
-            // Opcode 12: Add immediate shifted (addis)
-            // Format: addis RT, RA, SI
-            12 => {
+            // Opcodes 12–13: add immediate carrying (addic / addic.).
+            12 | 13 => {
                 let rt: u8 = ((word >> 21) & 0x1F) as u8;
                 let ra: u8 = ((word >> 16) & 0x1F) as u8;
                 let si: i16 = (word & 0xFFFF) as i16;
@@ -797,25 +796,6 @@ impl Instruction {
                     InstructionType::Arithmetic,
                     SmallVec::from_slice(&[
                         Operand::Register(rt),
-                        Operand::Register(ra),
-                        Operand::Immediate(si),
-                    ]),
-                )
-            }
-
-            // Opcode 13: Compare immediate (cmpi)
-            // Format: cmpi BF, L, RA, SI
-            // BF = bits 23-25, L = bit 21, RA = bits 16-20, SI = bits 0-15
-            13 => {
-                let bf: u8 = ((word >> 23) & 0x7) as u8;
-                let l: u8 = ((word >> 21) & 1) as u8;
-                let ra: u8 = ((word >> 16) & 0x1F) as u8;
-                let si: i16 = (word & 0xFFFF) as i16;
-                (
-                    InstructionType::Compare,
-                    SmallVec::from_slice(&[
-                        Operand::Condition(bf),
-                        Operand::Immediate(l as i16),
                         Operand::Register(ra),
                         Operand::Immediate(si),
                     ]),
@@ -832,25 +812,21 @@ impl Instruction {
             17 => (InstructionType::System, SmallVec::new()),
 
             // Opcode 18: Branch (b) - already implemented above
-
-            // Opcode 19: Branch conditional to count register (bcctr)
-            // Format: bcctr BO, BI, LK
-            // BO = bits 21-25, BI = bits 16-20, LK = bit 0
-            19 => {
-                let bo: u8 = ((word >> 21) & 0x1F) as u8;
-                let bi: u8 = ((word >> 16) & 0x1F) as u8;
-                let lk: u8 = (word & 1) as u8;
-                (
+            19 => match (word >> 1) & 0x3FF {
+                16 | 528 => (
                     InstructionType::Branch,
                     SmallVec::from_slice(&[
-                        Operand::Condition(bo),
-                        Operand::Condition(bi),
-                        Operand::Immediate(lk as i16),
+                        Operand::Condition(((word >> 21) & 31) as u8),
+                        Operand::Condition(((word >> 16) & 31) as u8),
+                        Operand::Immediate((word & 1) as i16),
                     ]),
-                )
-            }
+                ),
+                50 => (InstructionType::Branch, SmallVec::new()), // rfi
+                150 => (InstructionType::System, SmallVec::new()), // isync
+                _ => (InstructionType::Unknown, SmallVec::new()),
+            },
 
-            // Opcode 20: Rotate left word immediate then AND with mask (rlwimi)
+            // Opcode 20: Rotate left word immediate and insert under a mask (rlwimi)
             // Format: rlwimi RA, RS, SH, MB, ME
             // Handled in extended opcodes, but primary opcode 20 is also used
             20 => {
@@ -858,7 +834,7 @@ impl Instruction {
                 let ra: u8 = ((word >> 16) & 0x1F) as u8;
                 let sh: u8 = ((word >> 11) & 0x1F) as u8;
                 let mb: u8 = ((word >> 6) & 0x1F) as u8;
-                let me: u8 = (word & 0x1F) as u8;
+                let me: u8 = ((word >> 1) & 0x1F) as u8;
                 let mask: u32 = compute_mask(mb, me);
                 (
                     InstructionType::Rotate,
@@ -878,7 +854,7 @@ impl Instruction {
                 let ra: u8 = ((word >> 16) & 0x1F) as u8;
                 let sh: u8 = ((word >> 11) & 0x1F) as u8;
                 let mb: u8 = ((word >> 6) & 0x1F) as u8;
-                let me: u8 = (word & 0x1F) as u8;
+                let me: u8 = ((word >> 1) & 0x1F) as u8;
                 let mask: u32 = compute_mask(mb, me);
                 (
                     InstructionType::Rotate,
@@ -891,15 +867,15 @@ impl Instruction {
                 )
             }
 
-            // Opcode 22: Rotate left word then AND with mask (rlwnm)
+            // Opcode 23: Rotate left word then AND with mask (rlwnm)
             // Format: rlwnm RA, RS, RB, MB, ME
             // Handled in extended opcodes
-            22 => {
+            23 => {
                 let rs: u8 = ((word >> 21) & 0x1F) as u8;
                 let ra: u8 = ((word >> 16) & 0x1F) as u8;
                 let rb: u8 = ((word >> 11) & 0x1F) as u8;
                 let mb: u8 = ((word >> 6) & 0x1F) as u8;
-                let me: u8 = (word & 0x1F) as u8;
+                let me: u8 = ((word >> 1) & 0x1F) as u8;
                 let mask: u32 = compute_mask(mb, me);
                 (
                     InstructionType::Rotate,
@@ -907,27 +883,6 @@ impl Instruction {
                         Operand::Register(rs),
                         Operand::Register(ra),
                         Operand::Register(rb),
-                        Operand::Mask(mask),
-                    ]),
-                )
-            }
-
-            // Opcode 23: Rotate left word immediate then OR immediate (rlwimi)
-            // Format: rlwimi RA, RS, SH, MB, ME
-            // Similar to opcode 20, but with OR semantics
-            23 => {
-                let rs: u8 = ((word >> 21) & 0x1F) as u8;
-                let ra: u8 = ((word >> 16) & 0x1F) as u8;
-                let sh: u8 = ((word >> 11) & 0x1F) as u8;
-                let mb: u8 = ((word >> 6) & 0x1F) as u8;
-                let me: u8 = (word & 0x1F) as u8;
-                let mask: u32 = compute_mask(mb, me);
-                (
-                    InstructionType::Rotate,
-                    SmallVec::from_slice(&[
-                        Operand::Register(rs),
-                        Operand::Register(ra),
-                        Operand::ShiftAmount(sh),
                         Operand::Mask(mask),
                     ]),
                 )
@@ -1149,6 +1104,25 @@ impl Instruction {
         let rt: u8 = ((word >> 21) & 0x1F) as u8;
         let _rc: bool = (word & 1) != 0; // Record bit (update condition register)
 
+        // XO-form arithmetic takes OE from bit 10 separately from its opcode.
+        if word >> 26 == 31 {
+            let operands = match extended_opcode & 511 {
+                8 | 10 | 40 | 136 | 138 | 266 => Some(SmallVec::from_slice(&[
+                    Operand::Register(rt),
+                    Operand::Register(ra),
+                    Operand::Register(rb),
+                ])),
+                74 | 104 | 106 | 202 | 234 => Some(SmallVec::from_slice(&[
+                    Operand::Register(rt),
+                    Operand::Register(ra),
+                ])),
+                _ => None,
+            };
+            if let Some(operands) = operands {
+                return Ok((InstructionType::Arithmetic, operands));
+            }
+        }
+
         // Check for specific instruction patterns first (move instructions)
         // Move from link register (mflr) - RT field = 8, all other fields = 0
         if ((word >> 21) & 0x1F) == 8 && (word & 0x7FF) == 0 {
@@ -1167,143 +1141,12 @@ impl Instruction {
 
         // Decode based on extended opcode
         match extended_opcode {
-            // Extended opcode 266: Add (add)
-            // Format: add RT, RA, RB
-            // Only if primary opcode is 31 (not 63)
-            266 if (word >> 26) == 31 => Ok((
-                InstructionType::Arithmetic,
-                SmallVec::from_slice(&[
-                    Operand::Register(rt),
-                    Operand::Register(ra),
-                    Operand::Register(rb),
-                ]),
-            )),
-
-            // Extended opcode 40: Subtract from (subf)
-            // Format: subf RT, RA, RB (RT = RB - RA)
-            // Only if primary opcode is 31 (not 63, which is fneg)
-            40 if (word >> 26) == 31 => Ok((
-                InstructionType::Arithmetic,
-                SmallVec::from_slice(&[
-                    Operand::Register(rt),
-                    Operand::Register(ra),
-                    Operand::Register(rb),
-                ]),
-            )),
-
-            // Extended opcode 138: Add carrying (addc)
-            // Format: addc RT, RA, RB (RT = RA + RB, with carry)
-            138 => Ok((
-                InstructionType::Arithmetic,
-                SmallVec::from_slice(&[
-                    Operand::Register(rt),
-                    Operand::Register(ra),
-                    Operand::Register(rb),
-                ]),
-            )),
-
-            // Extended opcode 10: Add extended (adde)
-            // Format: adde RT, RA, RB (RT = RA + RB + CA, with carry)
-            10 => Ok((
-                InstructionType::Arithmetic,
-                SmallVec::from_slice(&[
-                    Operand::Register(rt),
-                    Operand::Register(ra),
-                    Operand::Register(rb),
-                ]),
-            )),
-
-            // Extended opcode 202: Add extended carrying (addze)
-            // Format: addze RT, RA (RT = RA + CA, with carry)
-            202 => Ok((
-                InstructionType::Arithmetic,
-                SmallVec::from_slice(&[Operand::Register(rt), Operand::Register(ra)]),
-            )),
-
-            // Extended opcode 234: Add to minus one extended (addme)
-            // Format: addme RT, RA (RT = RA + CA - 1, with carry)
-            234 => Ok((
-                InstructionType::Arithmetic,
-                SmallVec::from_slice(&[Operand::Register(rt), Operand::Register(ra)]),
-            )),
-
-            // Extended opcode 74: Subtract from extended zero (subfze)
-            // Format: subfze RT, RA (RT = CA - RA - 1, with carry)
-            74 => Ok((
-                InstructionType::Arithmetic,
-                SmallVec::from_slice(&[Operand::Register(rt), Operand::Register(ra)]),
-            )),
-
-            // Extended opcode 106: Subtract from minus one extended (subfme)
-            // Format: subfme RT, RA (RT = CA - RA - 2, with carry)
-            106 => Ok((
-                InstructionType::Arithmetic,
-                SmallVec::from_slice(&[Operand::Register(rt), Operand::Register(ra)]),
-            )),
-
             // Extended opcode 75: Negate (neg)
             // Format: neg RT, RA (RT = -RA)
             75 => Ok((
                 InstructionType::Arithmetic,
                 SmallVec::from_slice(&[Operand::Register(rt), Operand::Register(ra)]),
             )),
-
-            // Extended opcode 104: Negate with overflow (nego)
-            // Format: nego RT, RA (RT = -RA, sets overflow)
-            104 if (word >> 26) == 31 && ra != 0 => Ok((
-                InstructionType::Arithmetic,
-                SmallVec::from_slice(&[Operand::Register(rt), Operand::Register(ra)]),
-            )),
-
-            // Extended opcode 232: Add carrying with overflow (addco)
-            // Format: addco RT, RA, RB (RT = RA + RB, with carry and overflow)
-            232 => Ok((
-                InstructionType::Arithmetic,
-                SmallVec::from_slice(&[
-                    Operand::Register(rt),
-                    Operand::Register(ra),
-                    Operand::Register(rb),
-                ]),
-            )),
-
-            // Extended opcode 233: Add extended with overflow (addeo)
-            // Format: addeo RT, RA, RB (RT = RA + RB + CA, with carry and overflow)
-            233 if (word >> 26) == 31 => Ok((
-                InstructionType::Arithmetic,
-                SmallVec::from_slice(&[
-                    Operand::Register(rt),
-                    Operand::Register(ra),
-                    Operand::Register(rb),
-                ]),
-            )),
-
-            // Note: addmeo (234) and addzeo (202) overflow variants share the same
-            // extended opcode as addme/addze — handled above.
-
-            // Extended opcode 8: Subtract from carrying with overflow (subfco)
-            // Format: subfco RT, RA, RB (RT = RB - RA, with carry and overflow)
-            8 if (word >> 26) == 31 => Ok((
-                InstructionType::Arithmetic,
-                SmallVec::from_slice(&[
-                    Operand::Register(rt),
-                    Operand::Register(ra),
-                    Operand::Register(rb),
-                ]),
-            )),
-
-            // Extended opcode 136: Subtract from extended with overflow (subfeo)
-            // Format: subfeo RT, RA, RB (RT = RB - RA - (1 - CA), with carry and overflow)
-            136 if (word >> 26) == 31 && ra != 0 => Ok((
-                InstructionType::Arithmetic,
-                SmallVec::from_slice(&[
-                    Operand::Register(rt),
-                    Operand::Register(ra),
-                    Operand::Register(rb),
-                ]),
-            )),
-
-            // Note: subfzeo (74) and subfmeo (106) overflow variants share the same
-            // extended opcode as subfze/subfme — handled above.
 
             // Extended opcode 107: Multiply low word with overflow (mullwo)
             // Format: mullwo RT, RA, RB (RT = RA * RB, sets overflow)
@@ -1374,44 +1217,6 @@ impl Instruction {
             // Extended opcode 200: Divide word unsigned (divwu)
             // Format: divwu RT, RA, RB (RT = RA / RB, unsigned)
             200 => Ok((
-                InstructionType::Arithmetic,
-                SmallVec::from_slice(&[
-                    Operand::Register(rt),
-                    Operand::Register(ra),
-                    Operand::Register(rb),
-                ]),
-            )),
-
-            // Extended opcode 104: Divide word (divw) - already implemented above
-            // Extended opcode 40: Subtract from (subf) - already implemented above
-
-            // Extended opcode 8: Subtract from carrying (subfc)
-            // Format: subfc RT, RA, RB (RT = RB - RA, with carry)
-            8 => Ok((
-                InstructionType::Arithmetic,
-                SmallVec::from_slice(&[
-                    Operand::Register(rt),
-                    Operand::Register(ra),
-                    Operand::Register(rb),
-                ]),
-            )),
-
-            // Extended opcode 136: Subtract from extended (subfe)
-            // Format: subfe RT, RA, RB (RT = RB - RA - (1 - CA), with carry)
-            // Only if primary opcode is 31 (not 63, which is fnabs)
-            136 if (word >> 26) == 31 => Ok((
-                InstructionType::Arithmetic,
-                SmallVec::from_slice(&[
-                    Operand::Register(rt),
-                    Operand::Register(ra),
-                    Operand::Register(rb),
-                ]),
-            )),
-
-            // Extended opcode 104: Divide word (divw)
-            // Format: divw RT, RA, RB (RT = RA / RB)
-            // Only if primary opcode is 31 (not 63)
-            104 if (word >> 26) == 31 => Ok((
                 InstructionType::Arithmetic,
                 SmallVec::from_slice(&[
                     Operand::Register(rt),
@@ -1513,97 +1318,23 @@ impl Instruction {
                 ]),
             )),
 
-            // Extended opcode 24: Shift left word (slw)
-            // Format: slw RA, RS, RB (RA = RS << (RB & 0x1F))
-            // Only if primary opcode is 31 (not 63)
-            24 if (word >> 26) == 31 => {
-                let sh: u8 = ((word >> 11) & 0x1F) as u8;
-                Ok((
-                    InstructionType::Shift,
-                    SmallVec::from_slice(&[
-                        Operand::Register(rs),
-                        Operand::Register(ra),
-                        Operand::ShiftAmount(sh),
-                    ]),
-                ))
-            }
+            // X-form word shifts use RB; srawi uses the same field as an immediate.
+            24 | 536 | 792 | 824 if (word >> 26) == 31 => Ok((
+                InstructionType::Shift,
+                SmallVec::from_slice(&[
+                    Operand::Register(rs),
+                    Operand::Register(ra),
+                    if extended_opcode == 824 {
+                        Operand::ShiftAmount(rb)
+                    } else {
+                        Operand::Register(rb)
+                    },
+                ]),
+            )),
 
-            // Extended opcode 536: Shift right word (srw)
-            // Format: srw RA, RS, RB (RA = RS >> (RB & 0x1F))
-            // Only if primary opcode is 31 (not 63)
-            536 if (word >> 26) == 31 => {
-                let sh: u8 = ((word >> 11) & 0x1F) as u8;
-                Ok((
-                    InstructionType::Shift,
-                    SmallVec::from_slice(&[
-                        Operand::Register(rs),
-                        Operand::Register(ra),
-                        Operand::ShiftAmount(sh),
-                    ]),
-                ))
-            }
-
-            // Extended opcode 824: Shift left word immediate (slwi)
-            // Format: slwi RA, RS, SH (RA = RS << SH)
-            // This is actually rlwinm with MB=0, ME=31-SH
-            824 => {
-                let sh: u8 = ((word >> 11) & 0x1F) as u8;
-                Ok((
-                    InstructionType::Shift,
-                    SmallVec::from_slice(&[
-                        Operand::Register(rs),
-                        Operand::Register(ra),
-                        Operand::ShiftAmount(sh),
-                    ]),
-                ))
-            }
-
-            // Extended opcode 792: Shift right word immediate (srwi)
-            // Format: srwi RA, RS, SH (RA = RS >> SH)
-            // This is actually rlwinm with SH=32-SH, MB=SH, ME=31
-            792 if (word >> 26) == 31 => {
-                let sh: u8 = ((word >> 11) & 0x1F) as u8;
-                Ok((
-                    InstructionType::Shift,
-                    SmallVec::from_slice(&[
-                        Operand::Register(rs),
-                        Operand::Register(ra),
-                        Operand::ShiftAmount(sh),
-                    ]),
-                ))
-            }
-
-            // Extended opcode 794: Shift right algebraic word (sraw)
-            // Format: sraw RA, RS, RB (arithmetic right shift)
-            794 => {
-                let sh: u8 = ((word >> 11) & 0x1F) as u8;
-                Ok((
-                    InstructionType::Shift,
-                    SmallVec::from_slice(&[
-                        Operand::Register(rs),
-                        Operand::Register(ra),
-                        Operand::ShiftAmount(sh),
-                    ]),
-                ))
-            }
-
-            // Extended opcode 826: Shift right algebraic word immediate (srawi)
-            // Format: srawi RA, RS, SH (arithmetic right shift by immediate)
-            826 => {
-                let sh: u8 = ((word >> 11) & 0x1F) as u8;
-                Ok((
-                    InstructionType::Shift,
-                    SmallVec::from_slice(&[
-                        Operand::Register(rs),
-                        Operand::Register(ra),
-                        Operand::ShiftAmount(sh),
-                    ]),
-                ))
-            }
-
-            // Extended opcode 26: Count leading zeros word (cntlzw)
+            // Count leading zeroes and sign-extend integer subwords.
             // Format: cntlzw RA, RS
-            26 => Ok((
+            26 | 922 | 954 => Ok((
                 InstructionType::Arithmetic,
                 SmallVec::from_slice(&[Operand::Register(rs), Operand::Register(ra)]),
             )),
@@ -1781,31 +1512,18 @@ impl Instruction {
                 ]),
             )),
 
-            // Extended opcode 375: Store word with update indexed (stwux)
-            // Format: stwux RS, RA, RB - updates RA with effective address
+            // Extended opcode 375: Load halfword algebraic with update indexed (lhaux)
             375 => Ok((
-                InstructionType::Store,
+                InstructionType::Load,
                 SmallVec::from_slice(&[
-                    Operand::Register(rs),
+                    Operand::Register(rt),
                     Operand::Register(ra),
                     Operand::Register(rb),
                 ]),
             )),
 
-            // Extended opcode 439: Store byte with update indexed (stbux)
-            // Format: stbux RS, RA, RB - updates RA with effective address
-            439 => Ok((
-                InstructionType::Store,
-                SmallVec::from_slice(&[
-                    Operand::Register(rs),
-                    Operand::Register(ra),
-                    Operand::Register(rb),
-                ]),
-            )),
-
-            // Extended opcode 695: Store halfword with update indexed (sthux)
-            // Format: sthux RS, RA, RB - updates RA with effective address
-            695 => Ok((
+            // Indexed integer stores with update: stwux, stbux, sthux.
+            183 | 247 | 439 => Ok((
                 InstructionType::Store,
                 SmallVec::from_slice(&[
                     Operand::Register(rs),
@@ -2328,7 +2046,7 @@ impl Instruction {
             // Extended opcode 339: Move from special-purpose register (mfspr)
             // Format: mfspr RT, SPR
             // SPR encoding: ((SPR[0:4] << 5) | SPR[5:9])
-            339 => {
+            339 | 371 => {
                 let rt: u8 = ((word >> 21) & 0x1F) as u8;
                 let spr: u16 = ((((word >> 16) & 0x1F) << 5) | ((word >> 11) & 0x1F)) as u16;
                 Ok((
@@ -2359,16 +2077,11 @@ impl Instruction {
                 ))
             }
 
-            // Extended opcode 83: Move from condition register field (mfcrf)
-            // Format: mfcrf RT, CRM (move specific CR field)
-            83 => {
-                let rt: u8 = ((word >> 21) & 0x1F) as u8;
-                let crm: u8 = ((word >> 12) & 0xFF) as u8;
-                Ok((
-                    InstructionType::ConditionRegister,
-                    SmallVec::from_slice(&[Operand::Register(rt), Operand::Condition(crm)]),
-                ))
-            }
+            // Move from/to machine state register.
+            83 | 146 => Ok((
+                InstructionType::System,
+                SmallVec::from_slice(&[Operand::Register(rt)]),
+            )),
 
             // Extended opcode 144: Move to condition register (mtcr)
             // Format: mtcr RS
@@ -2378,17 +2091,6 @@ impl Instruction {
                 Ok((
                     InstructionType::ConditionRegister,
                     SmallVec::from_slice(&[Operand::Register(rs)]),
-                ))
-            }
-
-            // Extended opcode 146: Move to condition register field (mtcrf)
-            // Format: mtcrf CRM, RS (move to specific CR field)
-            146 => {
-                let rs: u8 = ((word >> 21) & 0x1F) as u8;
-                let crm: u8 = ((word >> 12) & 0xFF) as u8;
-                Ok((
-                    InstructionType::ConditionRegister,
-                    SmallVec::from_slice(&[Operand::Register(rs), Operand::Condition(crm)]),
                 ))
             }
 

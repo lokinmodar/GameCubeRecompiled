@@ -97,28 +97,46 @@ impl RecompilationPipeline {
         log::info!("Step 1: Decoding instructions...");
         let instructions: Vec<DecodedInstruction> = Self::decode_all_instructions(dol_file)?;
 
-        // Step 2: Discover functions. Use Ghidra only if GHIDRA_INSTALL_DIR is set;
-        // otherwise fall back to a naive scan of the decoded instructions so the
-        // pipeline runs end-to-end with no external tool. ponytail: naive linear
-        // sweep (split on `blr`), bounded; swap in Ghidra reachability for accuracy.
-        let ghidra_analysis: GhidraAnalysis = if std::env::var("GHIDRA_INSTALL_DIR").is_ok() {
+        // Use the same native discovery as analyze when no external analysis is available.
+        let external = if std::env::var("GHIDRA_INSTALL_DIR").is_ok() {
             log::info!("Step 2: Running Ghidra analysis (GHIDRA_INSTALL_DIR set)...");
             GhidraAnalysis::analyze(
                 &dol_file.path,
                 crate::recompiler::ghidra::GhidraBackend::HeadlessCli,
             )
-            .unwrap_or_else(|e| {
-                log::warn!("Ghidra analysis failed ({e}); falling back to naive discovery");
-                Self::naive_function_discovery(dol_file.entry_point, &instructions)
+            .map_err(|e| {
+                log::warn!("Ghidra analysis failed ({e}); falling back to native discovery")
             })
+            .ok()
         } else {
-            log::info!("Step 2: No GHIDRA_INSTALL_DIR; using naive function discovery...");
-            Self::naive_function_discovery(dol_file.entry_point, &instructions)
+            None
+        };
+        let native;
+        let functions: Vec<_> = if let Some(external) = &external {
+            external
+                .functions
+                .iter()
+                .map(|info| (info, info.body_ranges.as_deref(), None))
+                .collect()
+        } else {
+            native = super::discovery::discover(dol_file, &instructions);
+            native
+                .iter()
+                .map(|f| (&f.info, Some(f.ranges.as_slice()), Some(&f.local_jumps)))
+                .collect()
         };
 
         // Step 2b: Enrich functions with derived facts and report coverage.
-        let facts =
-            crate::recompiler::enrich::enrich_functions(&ghidra_analysis.functions, &instructions);
+        let facts: Vec<_> = functions
+            .iter()
+            .map(|(info, ranges, _)| {
+                super::enrich::analyze_body(
+                    info,
+                    super::enrich::instructions_in_function(info, &instructions, *ranges),
+                    ranges.unwrap_or_default().to_vec(),
+                )
+            })
+            .collect();
         let report = crate::recompiler::enrich::CoverageReport::from_facts(&facts);
         log::info!(
             "Enrichment: {} functions ({} leaf, {} with loops); instruction coverage {:.1}% ({}/{} translated)",
@@ -149,7 +167,7 @@ impl RecompilationPipeline {
 
         // Pre-allocate string buffer with estimated capacity
         // Estimate: ~1000 bytes per function on average
-        let estimated_capacity: usize = ghidra_analysis.functions.len() * 1000usize;
+        let estimated_capacity: usize = functions.len() * 1000usize;
         let mut rust_code: String = String::with_capacity(estimated_capacity);
 
         // Add module header
@@ -165,11 +183,11 @@ impl RecompilationPipeline {
             dol_file.entry_point
         ));
 
-        let total_functions: usize = ghidra_analysis.functions.len();
+        let total_functions: usize = functions.len();
         let mut successful_functions: usize = 0usize;
         let mut failed_functions: usize = 0usize;
 
-        for (idx, func) in ghidra_analysis.functions.iter().enumerate() {
+        for (idx, (func, ranges, local_jumps)) in functions.iter().enumerate() {
             // Progress reporting
             if idx % 10 == 0 || idx == total_functions - 1 {
                 log::info!(
@@ -183,7 +201,9 @@ impl RecompilationPipeline {
 
             // Get instructions for this function using address-based mapping
             let func_instructions: Vec<DecodedInstruction> =
-                Self::map_instructions_to_function(func, &instructions);
+                super::enrich::instructions_in_function(func, &instructions, *ranges)
+                    .cloned()
+                    .collect();
 
             if func_instructions.is_empty() {
                 log::warn!(
@@ -226,7 +246,11 @@ impl RecompilationPipeline {
                 basic_blocks: vec![],
             };
 
-            match codegen.generate_function(&func_metadata, &func_instructions) {
+            match codegen.generate_function_with_jumps(
+                &func_metadata,
+                &func_instructions,
+                *local_jumps,
+            ) {
                 Ok(func_code) => {
                     rust_code.push_str(&func_code);
                     rust_code.push('\n');
@@ -278,7 +302,7 @@ impl RecompilationPipeline {
         rust_code.push_str("    match address {\n");
 
         // Add function address mappings
-        for func in ghidra_analysis.functions.iter() {
+        for (func, _, _) in functions {
             let func_name = if func.name.is_empty() || func.name.starts_with("sub_") {
                 format!("func_0x{:08X}", func.address)
             } else {
@@ -357,7 +381,7 @@ impl RecompilationPipeline {
     }
 
     /// Analyze a DOL without generating code or needing any external tool:
-    /// decode, discover functions (naive sweep), and enrich them. Returns the
+    /// decode, discover functions, and enrich them. Returns the
     /// per-function facts and a whole-program coverage rollup. Used by the
     /// `analyze` CLI command.
     pub fn analyze(
@@ -367,8 +391,17 @@ impl RecompilationPipeline {
         crate::recompiler::enrich::CoverageReport,
     )> {
         let instructions = Self::decode_all_instructions(dol_file)?;
-        let analysis = Self::naive_function_discovery(dol_file.entry_point, &instructions);
-        let facts = crate::recompiler::enrich::enrich_functions(&analysis.functions, &instructions);
+        let facts: Vec<_> = super::discovery::discover(dol_file, &instructions)
+            .into_iter()
+            .map(|f| {
+                let body = super::enrich::instructions_in_function(
+                    &f.info,
+                    &instructions,
+                    Some(&f.ranges),
+                );
+                super::enrich::analyze_body(&f.info, body, f.ranges)
+            })
+            .collect();
         let report = crate::recompiler::enrich::CoverageReport::from_facts(&facts);
         Ok((facts, report))
     }
@@ -471,7 +504,10 @@ impl RecompilationPipeline {
         let mut failed = 0usize;
 
         for func in ghidra_analysis.functions.iter() {
-            let func_instructions = Self::map_instructions_to_function(func, instructions);
+            let func_instructions: Vec<_> =
+                super::enrich::instructions_in_function(func, instructions, None)
+                    .cloned()
+                    .collect();
 
             if func_instructions.is_empty() {
                 failed += 1;
@@ -655,197 +691,7 @@ impl RecompilationPipeline {
             }
         }
 
+        instructions.sort_by_key(|inst| inst.address);
         Ok(instructions)
-    }
-
-    /// Map instructions to a function based on address ranges.
-    ///
-    /// # Algorithm
-    /// Filters instructions that fall within the function's address range:
-    /// `func.address <= inst.address < func.address + func.size`
-    ///
-    /// # Edge Cases
-    /// - Functions with overlapping addresses: uses first match (functions sorted by address)
-    /// - Instructions outside any function: will be skipped (not included in any function)
-    /// - Functions with zero size: minimum size of 4 bytes (one instruction)
-    ///
-    /// # Arguments
-    /// * `func` - Function information from Ghidra analysis
-    /// * `instructions` - All decoded instructions from the DOL file
-    ///
-    /// # Returns
-    /// `Vec<DecodedInstruction>` - Instructions belonging to this function
-    #[inline] // May be called frequently
-    fn map_instructions_to_function(
-        func: &crate::recompiler::ghidra::FunctionInfo,
-        instructions: &[DecodedInstruction],
-    ) -> Vec<DecodedInstruction> {
-        // Ensure minimum function size (at least one instruction = 4 bytes)
-        let func_size: u32 = if func.size == 0u32 { 4u32 } else { func.size };
-        let func_end: u32 = func.address.wrapping_add(func_size);
-
-        instructions
-            .iter()
-            .filter(|inst| {
-                // Check if instruction address falls within function range
-                func.address <= inst.address && inst.address < func_end
-            })
-            .cloned()
-            .collect()
-    }
-
-    /// Discover functions without Ghidra: a linear sweep over decoded instructions
-    /// starting at the DOL entry point, splitting a new function after every `blr`
-    /// (return) instruction. Bounded by `GCRECOMP_MAX_FUNCS` (default 64) and
-    /// `GCRECOMP_MAX_INSTRS` (default 8192) so a full game (~800k instrs) doesn't
-    /// generate Rust that never finishes compiling.
-    ///
-    /// ponytail: naive heuristic; a real recompiler would use Ghidra/CFG reachability
-    /// to find true function boundaries. Raise the env caps for a fuller recompile.
-    fn naive_function_discovery(entry: u32, instructions: &[DecodedInstruction]) -> GhidraAnalysis {
-        use crate::recompiler::ghidra::FunctionInfo;
-        const BLR: u32 = 0x4E80_0020; // canonical `blr` (branch to link register)
-
-        let env_usize = |key: &str, default: usize| {
-            std::env::var(key)
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(default)
-        };
-        // Default to the whole game; the full DOL (~14k functions / ~840k
-        // instructions) compiles in ~90s. Lower these env vars to bound a quick run.
-        let max_funcs = env_usize("GCRECOMP_MAX_FUNCS", 2_000_000);
-        let max_instrs = env_usize("GCRECOMP_MAX_INSTRS", 20_000_000);
-
-        let mk = |start: u32, size: u32| FunctionInfo {
-            address: start,
-            name: format!("sub_{:08x}", start),
-            size,
-            calling_convention: "default".to_string(),
-            parameters: vec![],
-            return_type: None,
-            local_variables: vec![],
-            basic_blocks: vec![],
-        };
-
-        // Scan the instruction window (from the entry, bounded).
-        let scanned: Vec<&DecodedInstruction> = instructions
-            .iter()
-            .filter(|i| i.address >= entry)
-            .take(max_instrs)
-            .collect();
-        if scanned.is_empty() {
-            return GhidraAnalysis {
-                functions: vec![],
-                symbols: vec![],
-                decompiled_code: std::collections::HashMap::new(),
-                instructions: std::collections::HashMap::new(),
-            };
-        }
-        let lo = scanned.first().unwrap().address;
-        let hi = scanned.last().unwrap().address.wrapping_add(4);
-        let in_text = |a: u32| a >= lo && a < hi;
-
-        // Function starts (leaders): the entry, the instruction after every `blr`
-        // (next function), and every `bl` call target (a called function entry).
-        // Discovering call targets is what lets the boot actually call its
-        // subroutines — splitting only on `blr` left most call targets unmapped.
-        let mut leaders: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
-        leaders.insert(lo);
-        for inst in &scanned {
-            let raw = inst.raw;
-            if raw == BLR {
-                let nxt = inst.address.wrapping_add(4);
-                if in_text(nxt) {
-                    leaders.insert(nxt);
-                }
-            }
-            // bl: primary opcode 18, LK set, AA clear (relative call).
-            if (raw >> 26) == 18 && (raw & 1) == 1 && (raw >> 1) & 1 == 0 {
-                let disp = ((raw & 0x03FF_FFFC) as i32) << 6 >> 6;
-                let tgt = inst.address.wrapping_add(disp as u32);
-                if in_text(tgt) {
-                    leaders.insert(tgt);
-                }
-            }
-        }
-
-        // Each function spans [leader, next_leader).
-        let starts: Vec<u32> = leaders.into_iter().collect();
-        let mut functions: Vec<FunctionInfo> = Vec::with_capacity(starts.len());
-        for (i, &start) in starts.iter().enumerate() {
-            if functions.len() >= max_funcs {
-                break;
-            }
-            let end = starts.get(i + 1).copied().unwrap_or(hi);
-            let size = end.wrapping_sub(start);
-            if size > 0 {
-                functions.push(mk(start, size));
-            }
-        }
-
-        log::info!(
-            "Naive discovery: {} functions from entry 0x{:08X} ({} instructions scanned, {} call targets)",
-            functions.len(),
-            entry,
-            scanned.len(),
-            starts.len(),
-        );
-
-        GhidraAnalysis {
-            functions,
-            symbols: vec![],
-            decompiled_code: std::collections::HashMap::new(),
-            instructions: std::collections::HashMap::new(),
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::recompiler::decoder::Instruction;
-
-    // Decode real instruction words so the test exercises the same `raw`/`address`
-    // fields naive discovery keys on. 0x4E800020 = blr; 0x38000000 = a non-return.
-    fn instrs(words: &[u32], base: u32) -> Vec<DecodedInstruction> {
-        words
-            .iter()
-            .enumerate()
-            .map(|(i, &w)| Instruction::decode(w, base + (i as u32) * 4).unwrap())
-            .collect()
-    }
-
-    #[test]
-    fn naive_discovery_splits_on_blr_from_entry() {
-        const NOP: u32 = 0x3800_0000;
-        const BLR: u32 = 0x4E80_0020;
-        // 0x100..: [pre-entry junk] | f1: nop,nop,blr | f2: nop,blr
-        let words = [NOP, NOP, /* entry@0x108 */ NOP, NOP, BLR, NOP, BLR];
-        let is = instrs(&words, 0x100);
-        let entry = 0x108;
-
-        let a = RecompilationPipeline::naive_function_discovery(entry, &is);
-
-        assert_eq!(a.functions.len(), 2, "two blr-delimited functions");
-        assert_eq!(
-            a.functions[0].address, 0x108,
-            "first function starts at entry"
-        );
-        assert_eq!(a.functions[0].size, 12, "f1 = 3 instrs (nop,nop,blr)");
-        assert_eq!(a.functions[1].address, 0x114);
-        assert_eq!(a.functions[1].size, 8, "f2 = 2 instrs (nop,blr)");
-    }
-
-    #[test]
-    fn naive_discovery_closes_trailing_function_without_blr() {
-        const NOP: u32 = 0x3800_0000;
-        let is = instrs(&[NOP, NOP, NOP], 0x200);
-        let a = RecompilationPipeline::naive_function_discovery(0x200, &is);
-        assert_eq!(a.functions.len(), 1);
-        assert_eq!(
-            a.functions[0].size, 12,
-            "no blr -> one function spanning all 3"
-        );
     }
 }

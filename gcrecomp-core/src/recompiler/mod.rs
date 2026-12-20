@@ -1,6 +1,7 @@
 pub mod analysis;
 pub mod codegen;
 pub mod decoder;
+mod discovery;
 pub mod enrich;
 pub mod error;
 pub mod ghidra;

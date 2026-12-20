@@ -90,3 +90,44 @@ impl Default for InterruptSystem {
         Self::new()
     }
 }
+
+/// Enter the SDK's external exception handler with the registers its vector
+/// prologue normally saves before loading that handler from the exception table.
+pub(in crate::runtime) fn dispatch_external(
+    pc: u32,
+    ctx: &mut crate::runtime::context::CpuContext,
+    memory: &mut crate::runtime::memory::MemoryManager,
+    dispatch: crate::runtime::GuestDispatch,
+) -> anyhow::Result<Option<u32>> {
+    const EXTERNAL: u32 = 4;
+    let handler = memory.read_u32(0x8000_3000 + EXTERNAL * 4)?;
+    let context = memory.read_u32(0x8000_00D4)?;
+    if handler == 0 || context == 0 {
+        return Ok(None);
+    }
+    ctx.srr0 = pc;
+    ctx.srr1 = ctx.msr;
+    for (offset, value) in [
+        (12, ctx.get_register(3)),
+        (16, ctx.get_register(4)),
+        (20, ctx.get_register(5)),
+        (128, ctx.cr),
+        (132, ctx.lr),
+        (136, ctx.ctr),
+        (140, ctx.xer),
+        (408, ctx.srr0),
+        (412, ctx.srr1),
+    ] {
+        memory.write_u32(context.wrapping_add(offset), value)?;
+    }
+    let state = context.wrapping_add(418);
+    memory.write_u16(state, memory.read_u16(state)? | 2)?;
+    ctx.msr &= !0x8000;
+    ctx.set_register(3, EXTERNAL);
+    ctx.set_register(4, context);
+    log::debug!("External interrupt at {pc:#010x} dispatched through {handler:#010x}");
+    let result = dispatch(handler, ctx, memory)?;
+    anyhow::bail!(
+        "External interrupt handler {handler:#010x} did not execute rfi (returned {result:?})"
+    );
+}

@@ -50,11 +50,19 @@ impl GameApp {
         if std::env::var("GCRECOMP_TRACE").is_ok() {
             gcrecomp_core::runtime::enable_trace();
         }
-        // Give the recompiled boot code a few seconds, then stop it (it spins on
-        // hardware we don't fully emulate). The window then shows the resulting XFB.
-        gcrecomp_core::runtime::arm_watchdog(5);
+        let boot_timeout = std::env::var("GCRECOMP_BOOT_TIMEOUT_SECS")
+            .ok()
+            .and_then(|seconds| seconds.parse::<u64>().ok())
+            .filter(|&seconds| seconds > 0)
+            .unwrap_or(5);
+        gcrecomp_core::runtime::arm_watchdog(boot_timeout);
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            recompiled::call_function_by_address(entry, &mut ctx, &mut memory)
+            gcrecomp_core::runtime::run_guest(
+                entry,
+                &mut ctx,
+                &mut memory,
+                recompiled::call_function_by_address,
+            )
         }));
         match r {
             Ok(Ok(v)) => info!("Recompiled entry 0x{:08X} returned {:?}", entry, v),
@@ -71,13 +79,19 @@ impl GameApp {
 
         // Did the recompiled boot program the VI framebuffer register (VI_TFBL,
         // 0xCC00201C)? If so, that's the real XFB address. The register stores the
-        // physical address >> 5 in its low 24 bits.
+        // physical address or its 32-byte page number in the low 24 bits.
         let vi_xfb = memory
             .read_u32(0xCC00_201C)
             .ok()
             .filter(|&v| v != 0)
             .map(|tfbl| {
-                let xfb = 0x8000_0000 | ((tfbl & 0x00FF_FFFF) << 5);
+                let base = tfbl & 0x00FF_FFFF;
+                let offset = if tfbl & 0x1000_0000 != 0 {
+                    base << 5
+                } else {
+                    base
+                };
+                let xfb = 0x8000_0000 | offset;
                 info!("VI_TFBL=0x{tfbl:08X} -> using XFB at 0x{xfb:08X}");
                 xfb
             });

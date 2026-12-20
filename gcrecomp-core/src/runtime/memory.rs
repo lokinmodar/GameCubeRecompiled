@@ -19,6 +19,10 @@
 //! GameCube uses physical addresses directly. Main RAM is mapped at 0x80000000,
 //! so we subtract this base address to get the RAM offset.
 
+use super::audio::{self, AudioStream};
+use super::dsp::{self, DspInterface};
+use super::exi::{self, ExpansionInterface};
+use super::video::{self, VideoInterrupts};
 use anyhow::{Context, Result};
 
 /// Memory manager for GameCube memory operations.
@@ -35,6 +39,10 @@ pub struct MemoryManager {
     ram: Vec<u8>,
     /// I/O registers (hardware register space: 0xCC000000-0xCC00FFFF)
     io_regs: Vec<u8>,
+    exi: ExpansionInterface,
+    dsp: DspInterface,
+    video: VideoInterrupts,
+    audio: AudioStream,
 }
 
 impl MemoryManager {
@@ -55,6 +63,10 @@ impl MemoryManager {
         Self {
             ram: vec![0u8; RAM_SIZE],
             io_regs: vec![0u8; IO_SIZE],
+            exi: ExpansionInterface::new(),
+            dsp: DspInterface::default(),
+            video: VideoInterrupts::default(),
+            audio: AudioStream::new(),
         }
     }
 
@@ -138,6 +150,28 @@ impl MemoryManager {
     /// Read a 32-bit value from I/O register space.
     #[inline]
     pub fn read_io_u32(&self, address: u32) -> Result<u32> {
+        match address {
+            audio::CONTROL => return Ok(self.audio.control()),
+            audio::SAMPLE_COUNTER => return Ok(self.audio.count()),
+            video::PI_CAUSE => {
+                const PI_DSP: u32 = 0x40;
+                let offset = (address - 0xCC00_0000) as usize;
+                let cause = u32::from_be_bytes(self.io_regs[offset..offset + 4].try_into().unwrap());
+                let base = (dsp::BASE - 0xCC00_0000) as usize;
+                let dsp = if DspInterface::interrupt_pending(&self.io_regs[base..]) {
+                    PI_DSP
+                } else {
+                    0
+                };
+                return Ok((cause & !PI_DSP) | dsp);
+            }
+            _ => {}
+        }
+        if address == dsp::BASE + 4 {
+            return Ok(
+                (u32::from(self.read_u16(address)?) << 16) | u32::from(self.read_u16(address + 2)?)
+            );
+        }
         let offset = (address.wrapping_sub(0xCC000000u32)) as usize;
         if offset + 3 < self.io_regs.len() {
             let bytes: [u8; 4] = [
@@ -155,6 +189,31 @@ impl MemoryManager {
     /// Write a 32-bit value to I/O register space.
     #[inline]
     pub fn write_io_u32(&mut self, address: u32, value: u32) -> Result<()> {
+        match address {
+            audio::CONTROL => {
+                self.audio.write_control(value);
+                return Ok(());
+            }
+            audio::SAMPLE_COUNTER => {
+                self.audio.write_count(value);
+                return Ok(());
+            }
+            _ => {}
+        }
+        if (0xCC00_2000..0xCC00_2100).contains(&address) && address & 3 == 0 {
+            self.write_u16(address, (value >> 16) as u16)?;
+            return self.write_u16(address + 2, value as u16);
+        }
+        if (dsp::BASE..=dsp::BASE + 0x38).contains(&address) && address & 3 == 0 {
+            self.write_u16(address, (value >> 16) as u16)?;
+            return self.write_u16(address + 2, value as u16);
+        }
+        if ExpansionInterface::handles(address) {
+            let base = (exi::BASE - 0xCC00_0000) as usize;
+            return self
+                .exi
+                .write(&mut self.io_regs[base..], &mut self.ram, address, value);
+        }
         let offset = (address.wrapping_sub(0xCC000000u32)) as usize;
         if offset + 3 < self.io_regs.len() {
             let bytes = value.to_be_bytes();
@@ -208,6 +267,9 @@ impl MemoryManager {
     /// ```
     #[inline] // Hot path - may be inlined
     pub fn read_u16(&self, address: u32) -> Result<u16> {
+        if let Some(value) = self.dsp.read_halfword(address) {
+            return Ok(value);
+        }
         let (buf, off) = self.region(address).context("Invalid memory address")?;
         if off + 2 > buf.len() {
             anyhow::bail!("Memory read out of bounds");
@@ -232,6 +294,9 @@ impl MemoryManager {
     /// ```
     #[inline] // Hot path - may be inlined
     pub fn read_u32(&self, address: u32) -> Result<u32> {
+        if (0xCC00_0000..=0xCC00_FFFF).contains(&address) {
+            return self.read_io_u32(address);
+        }
         let (buf, off) = self.region(address).context("Invalid memory address")?;
         if off + 4 > buf.len() {
             anyhow::bail!("Memory read out of bounds");
@@ -311,12 +376,32 @@ impl MemoryManager {
     /// ```
     #[inline] // Hot path - may be inlined
     pub fn write_u16(&mut self, address: u32, value: u16) -> Result<()> {
+        if (dsp::BASE..=dsp::BASE + 0x3A).contains(&address) && address & 1 == 0 {
+            let base = (dsp::BASE - 0xCC00_0000) as usize;
+            return self.dsp.write_halfword(
+                &mut self.io_regs[base..],
+                &mut self.ram,
+                (address - dsp::BASE) as usize,
+                value,
+            );
+        }
         let (buf, off) = self.region_mut(address).context("Invalid memory address")?;
         if off + 2 > buf.len() {
             anyhow::bail!("Memory write out of bounds");
         }
         buf[off..off + 2].copy_from_slice(&value.to_be_bytes());
+        if (0xCC00_2000..0xCC00_2100).contains(&address) {
+            self.video.write(&mut self.io_regs, address);
+        }
         Ok(())
+    }
+
+    pub(super) fn external_interrupt_pending(
+        &mut self,
+        elapsed: std::time::Duration,
+    ) -> Result<bool> {
+        self.video.advance(&mut self.io_regs, elapsed);
+        Ok(self.read_io_u32(video::PI_CAUSE)? & self.read_io_u32(video::PI_MASK)? != 0)
     }
 
     /// Write a 32-bit word (big-endian) to memory.
@@ -337,6 +422,9 @@ impl MemoryManager {
     /// ```
     #[inline] // Hot path - may be inlined
     pub fn write_u32(&mut self, address: u32, value: u32) -> Result<()> {
+        if (0xCC00_0000..=0xCC00_FFFF).contains(&address) {
+            return self.write_io_u32(address, value);
+        }
         let (buf, off) = self.region_mut(address).context("Invalid memory address")?;
         if off + 4 > buf.len() {
             anyhow::bail!("Memory write out of bounds");
@@ -541,6 +629,38 @@ mod tests {
     }
 
     #[test]
+    fn audio_sample_counter_is_visible_at_mmio() -> Result<()> {
+        let mut memory = MemoryManager::new();
+        memory.write_u32(audio::SAMPLE_COUNTER, 123)?;
+        assert_eq!(memory.read_io_u32(audio::SAMPLE_COUNTER)?, 123);
+        memory.write_io_u32(audio::CONTROL, 1 << 5)?;
+        assert_eq!(memory.read_u32(audio::CONTROL)?, 0);
+        assert_eq!(memory.read_u32(audio::SAMPLE_COUNTER)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn video_interrupt_latches_and_acknowledges_retrace() -> Result<()> {
+        use std::time::Duration;
+
+        let mut memory = MemoryManager::new();
+        memory.write_u16(0xCC00_2002, 1)?;
+        memory.write_u32(0xCC00_2030, 0x1001_0001)?;
+        assert!(!memory.external_interrupt_pending(Duration::ZERO)?);
+        assert!(!memory.external_interrupt_pending(Duration::from_millis(17))?);
+        assert_eq!(memory.read_u16(0xCC00_2030)?, 0x9001);
+        assert_eq!(memory.read_u32(video::PI_CAUSE)?, 0x100);
+        memory.write_u32(video::PI_MASK, 0x100)?;
+        assert!(memory.external_interrupt_pending(Duration::from_millis(17))?);
+        memory.write_u16(0xCC00_2030, 0x1001)?;
+        assert_eq!(memory.read_u32(video::PI_CAUSE)?, 0);
+        assert!(!memory.external_interrupt_pending(Duration::from_millis(17))?);
+        memory.write_u16(0xCC00_2002, 2)?;
+        assert_eq!(memory.read_u32(0xCC00_2030)?, 0);
+        Ok(())
+    }
+
+    #[test]
     fn hardware_registers_route_to_io_space() {
         // 0xCC002000 is the VI register block. Before the region() fix these
         // writes returned Err and were dropped; now they persist and read back.
@@ -551,5 +671,113 @@ mod tests {
         assert_eq!(m.read_u16(0xCC00_2002).unwrap(), 0xABCD);
         m.write_u8(0xCC00_3000, 0x42).unwrap(); // DSP region
         assert_eq!(m.read_u8(0xCC00_3000).unwrap(), 0x42);
+    }
+
+    #[test]
+    fn exi_sram_immediate_and_dma() {
+        let mut m = MemoryManager::new();
+        let base = exi::BASE;
+        m.write_u32(base, 0x100).unwrap();
+        m.write_u32(base + 16, 0xA000_0100).unwrap();
+        m.write_u32(base + 12, 0x35).unwrap();
+        assert_eq!(m.read_u32(base + 12).unwrap(), 0x34);
+        assert_eq!(m.read_u32(base).unwrap(), 0x108);
+        m.write_u32(base + 16, 0x1234_5678).unwrap();
+        m.write_u32(base + 12, 0x35).unwrap();
+        m.write_u32(base, 0x08).unwrap();
+        assert_eq!(m.read_u32(base).unwrap(), 0);
+
+        m.write_u32(base, 0x100).unwrap();
+        m.write_u32(base + 16, 0x2000_0100).unwrap();
+        m.write_u32(base + 12, 0x35).unwrap();
+        m.write_u32(base + 4, 0x1000).unwrap();
+        m.write_u32(base + 8, 64).unwrap();
+        m.write_u32(base + 12, 3).unwrap();
+        assert_eq!(m.read_u32(base + 12).unwrap(), 2);
+        assert_eq!(m.read_u32(0x8000_1000).unwrap(), 0x1234_5678);
+        assert_eq!(m.read_u32(0x8000_1004).unwrap(), 0);
+
+        m.write_u32(base + 4, 0x180_0000).unwrap();
+        assert!(m.write_u32(base + 12, 3).is_err());
+    }
+
+    #[test]
+    fn dsp_boot_mail_and_aram_dma() {
+        let mut m = MemoryManager::new();
+        let base = dsp::BASE;
+        let ctl = base + 0x0A;
+        m.write_u16(ctl, 0x08AD).unwrap();
+        assert_eq!(m.read_u16(ctl).unwrap() & 1, 0);
+        assert_eq!(m.read_u16(base + 4).unwrap(), 0);
+        m.write_u32(0x8000_1000, 0x1234_5678).unwrap();
+        m.write_u32(base + 0x20, 0x1000).unwrap();
+        m.write_u32(base + 0x24, 0).unwrap();
+        m.write_u32(base + 0x28, 32).unwrap();
+        assert_eq!(m.read_u16(ctl).unwrap() & 0x20, 0x20);
+        m.write_u16(ctl, 0x0820).unwrap();
+        assert_eq!(m.read_u16(ctl).unwrap() & 0x20, 0);
+        m.write_u32(base + 0x20, 0x2000).unwrap();
+        m.write_u32(base + 0x24, 0).unwrap();
+        m.write_u16(base + 0x28, 0x8000).unwrap();
+        m.write_u16(base + 0x2A, 32).unwrap();
+        assert_eq!(m.read_u32(0x8000_2000).unwrap(), 0x1234_5678);
+
+        m.write_u16(ctl, 0).unwrap();
+        assert_eq!(m.read_u16(base + 4).unwrap(), 0x8054);
+        assert_eq!(m.read_io_u32(base + 4).unwrap(), 0x8054_4348);
+        assert_eq!(m.read_u16(base + 4).unwrap(), 0x0054);
+        m.write_u16(ctl, 0).unwrap();
+        assert_eq!(m.read_u16(base + 4).unwrap(), 0x0054);
+    }
+
+    #[test]
+    fn dsp_reset_releases_rom_mail_when_unhalted() -> Result<()> {
+        let mut memory = MemoryManager::new();
+        let base = dsp::BASE;
+        memory.write_u16(base + 0x0A, 0x0805)?;
+        assert_eq!(memory.read_u16(base + 4)?, 0);
+
+        memory.write_u16(base, 0x80F3)?;
+        memory.write_u16(base + 0x0A, 0x0800)?;
+        assert_eq!(memory.read_u16(base)?, 0x80F3);
+        assert_eq!(memory.read_u32(base + 4)?, 0x8071_FEED);
+        assert_eq!(memory.read_u16(base + 4)?, 0x0071);
+
+        memory.write_u16(base + 2, 0xA001)?;
+        assert_eq!(memory.read_u16(base)?, 0x00F3);
+
+        memory.write_u16(base + 0x0A, 0x0804)?;
+        memory.write_u32(base, 0x80F3_C002)?;
+        assert_eq!(memory.read_u16(base)?, 0x80F3);
+        memory.write_u16(base + 0x0A, 0x0800)?;
+        assert_eq!(memory.read_u16(base)?, 0x00F3);
+        Ok(())
+    }
+
+    #[test]
+    fn dsp_rom_task_start_raises_a_masked_interrupt() -> Result<()> {
+        let mut memory = MemoryManager::new();
+        let base = dsp::BASE;
+        let control = base + 0x0A;
+        memory.write_u16(control, 0x0801)?;
+        assert_eq!(memory.read_u32(base + 4)?, 0x8071_FEED);
+        memory.write_u32(0x8000_1000, 0x1234_5678)?;
+        for mail in [
+            0x80F3_A001, 0x8000_1000, 0x80F3_C002, 0x10, 0x80F3_A002, 4,
+            0x80F3_B002, 0, 0x80F3_D001, 0x10,
+        ] {
+            memory.write_u32(base, mail)?;
+            assert_eq!(memory.read_u16(base)? & 0x8000, 0);
+        }
+        assert_eq!(memory.read_u16(control)? & 0x80, 0x80);
+        memory.write_u32(video::PI_MASK, 0x40)?;
+        assert!(!memory.external_interrupt_pending(std::time::Duration::ZERO)?);
+        memory.write_u16(control, 0x0900)?;
+        assert!(memory.external_interrupt_pending(std::time::Duration::ZERO)?);
+        assert_eq!(memory.read_u32(base + 4)?, 0xDCD1_0000);
+        memory.write_u16(control, 0x0980)?;
+        assert!(!memory.external_interrupt_pending(std::time::Duration::ZERO)?);
+        assert_eq!(memory.read_u16(base + 4)?, 0x5CD1);
+        Ok(())
     }
 }

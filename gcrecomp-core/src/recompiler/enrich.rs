@@ -1,20 +1,19 @@
 //! Function enrichment: derive useful facts about each discovered function from
 //! its decoded instructions.
 //!
-//! Naive discovery (see `pipeline::naive_function_discovery`) only knows a
-//! function's address and byte size. This pass walks the instructions inside each
-//! function and adds information the recompiler can act on:
+//! This pass walks the instructions assigned to each function and adds
+//! information the recompiler can act on:
 //!
 //! - **call graph**: which addresses the function calls (`bl`), and whether it is
 //!   a *leaf* (calls nothing — so codegen can skip link-register save/restore).
 //! - **shape**: whether it ends in a return (`blr`) and whether it contains a
 //!   backward branch (a loop).
-//! - **coverage**: how many of its instructions the decoder actually understood
-//!   (non-`Unknown`), i.e. how much of it becomes real translated code vs. a
-//!   commented-out stub. This is the honest "how much did we recompile" number.
+//! - **coverage**: how many of its instructions the decoder classified
+//!   (non-`Unknown`).
 
 use crate::recompiler::decoder::{DecodedInstruction, InstructionType};
 use crate::recompiler::ghidra::FunctionInfo;
+use std::ops::Range;
 
 /// Derived facts about one function. This is the "info added to a function".
 #[derive(Debug, Clone, Default)]
@@ -23,6 +22,8 @@ pub struct FunctionFacts {
     pub name: String,
     pub instruction_count: usize,
     pub byte_size: u32,
+    /// Actual instruction ranges of native discovery (exclusive end).
+    pub body_ranges: Vec<Range<u32>>,
     /// Addresses called via `bl` (deduplicated, in first-seen order).
     pub call_targets: Vec<u32>,
     /// True if the function never calls another function.
@@ -45,25 +46,59 @@ fn sign_extend_li(raw: u32) -> i32 {
     (li << 6) >> 6 // shift the sign bit (bit 25) up and back down
 }
 
-/// Compute facts for a single function from the slice of instructions that fall
-/// within `[func.address, func.address + func.size)`.
+/// Compute facts from the exported body or, for legacy exports, its declared span.
 pub fn analyze_function(func: &FunctionInfo, instructions: &[DecodedInstruction]) -> FunctionFacts {
-    let end = func.address.wrapping_add(func.size.max(4));
     let body: Vec<&DecodedInstruction> = instructions
         .iter()
-        .filter(|i| func.address <= i.address && i.address < end)
+        .filter(|i| match &func.body_ranges {
+            Some(ranges) => ranges.iter().any(|range| range.contains(&i.address)),
+            None => {
+                func.address <= i.address
+                    && i.address < func.address.saturating_add(func.size.max(4))
+            }
+        })
         .collect();
+    analyze_body(
+        func,
+        body.into_iter(),
+        func.body_ranges.clone().unwrap_or_default(),
+    )
+}
 
+pub(super) fn instructions_in_function<'a>(
+    func: &FunctionInfo,
+    instructions: &'a [DecodedInstruction],
+    ranges: Option<&[Range<u32>]>,
+) -> impl Iterator<Item = &'a DecodedInstruction> {
+    let contiguous = func.address..func.address.saturating_add(func.size.max(4));
+    let ranges = ranges
+        .or(func.body_ranges.as_deref())
+        .unwrap_or(std::slice::from_ref(&contiguous));
+    let mut slices = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        let start = instructions.partition_point(|i| i.address < range.start);
+        let end = instructions.partition_point(|i| i.address < range.end);
+        slices.push(&instructions[start..end]);
+    }
+    slices.into_iter().flatten()
+}
+
+pub(super) fn analyze_body<'a>(
+    func: &FunctionInfo,
+    body: impl Iterator<Item = &'a DecodedInstruction>,
+    body_ranges: Vec<Range<u32>>,
+) -> FunctionFacts {
     let mut facts = FunctionFacts {
         address: func.address,
         name: func.name.clone(),
         byte_size: func.size,
-        instruction_count: body.len(),
+        body_ranges,
         is_leaf: true,
         ..Default::default()
     };
 
-    for inst in &body {
+    for inst in body {
+        facts.instruction_count += 1;
         let raw = inst.raw;
         let primary = raw >> 26;
 
@@ -170,6 +205,7 @@ mod tests {
             address: addr,
             name: format!("sub_{:08x}", addr),
             size,
+            body_ranges: None,
             calling_convention: "default".into(),
             parameters: vec![],
             return_type: None,

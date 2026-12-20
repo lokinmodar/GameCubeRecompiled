@@ -4,6 +4,7 @@ pub mod register;
 
 use crate::recompiler::analysis::FunctionMetadata;
 use crate::recompiler::decoder::{DecodedInstruction, InstructionType, Operand};
+use crate::recompiler::discovery::LocalJumps;
 use anyhow::Result;
 use std::collections::{BTreeSet, HashMap};
 
@@ -47,6 +48,15 @@ impl CodeGenerator {
         metadata: &FunctionMetadata,
         instructions: &[DecodedInstruction],
     ) -> Result<String> {
+        self.generate_function_with_jumps(metadata, instructions, None)
+    }
+
+    pub(super) fn generate_function_with_jumps(
+        &mut self,
+        metadata: &FunctionMetadata,
+        instructions: &[DecodedInstruction],
+        local_jumps: Option<&LocalJumps>,
+    ) -> Result<String> {
         let mut code = String::new();
 
         // Generate function signature
@@ -56,7 +66,7 @@ impl CodeGenerator {
         self.indent_level += 1;
 
         // Generate function body
-        code.push_str(&self.generate_function_body(instructions)?);
+        code.push_str(&self.generate_function_body(metadata.address, instructions, local_jumps)?);
 
         self.indent_level -= 1;
         code.push_str("}\n");
@@ -94,33 +104,60 @@ impl CodeGenerator {
     }
 
     /// Generate a function body as a basic-block state machine:
-    /// `let mut __blk = 0; loop { match __blk { 0 => {...}, ... } }`.
+    /// Start at the entry block and dispatch subsequent blocks by index.
     /// Branches set `__blk` to the target block (intra-function) so loops and
     /// conditionals actually execute, instead of returning at the first branch.
     /// An iteration guard bounds runaway loops so a recompiled spin-wait can't hang
     /// the host. We intentionally skip dead-code elimination here — it would drop
     /// instructions and break the address→block mapping.
-    fn generate_function_body(&mut self, instructions: &[DecodedInstruction]) -> Result<String> {
+    fn generate_function_body(
+        &mut self,
+        entry: u32,
+        instructions: &[DecodedInstruction],
+        local_jumps: Option<&LocalJumps>,
+    ) -> Result<String> {
         if instructions.is_empty() {
             return Ok(format!("{}Ok(Some(ctx.get_register(3)))\n", self.indent()));
         }
 
-        let func_start = instructions[0].address;
-        let func_end = instructions.last().unwrap().address.wrapping_add(4);
+        let has_instruction = |address| {
+            instructions
+                .binary_search_by_key(&address, |inst| inst.address)
+                .is_ok()
+        };
+        anyhow::ensure!(
+            has_instruction(entry),
+            "Function entry {entry:#010x} has no decoded instruction"
+        );
 
         // 1. Leaders: function entry, branch targets (intra), and post-branch addresses.
         let mut leaders: BTreeSet<u32> = BTreeSet::new();
-        leaders.insert(func_start);
+        leaders.insert(instructions[0].address);
+        leaders.insert(entry);
+        if let Some(jumps) = local_jumps {
+            leaders.extend(
+                jumps
+                    .values()
+                    .flatten()
+                    .copied()
+                    .filter(|&t| has_instruction(t)),
+            );
+        }
+        for pair in instructions.windows(2) {
+            if pair[0].address.wrapping_add(4) != pair[1].address {
+                leaders.insert(pair[1].address);
+            }
+        }
         for inst in instructions {
             if !matches!(inst.instruction.instruction_type, InstructionType::Branch) {
                 continue;
             }
             let after = inst.address.wrapping_add(4);
-            if (func_start..func_end).contains(&after) {
+            if has_instruction(after) {
                 leaders.insert(after);
             }
             if let Some(t) = Self::branch_target(inst) {
-                if (func_start..func_end).contains(&t) {
+                if has_instruction(t) {
                     leaders.insert(t);
                 }
             }
@@ -145,35 +182,45 @@ impl CodeGenerator {
         // 3. Emit the state machine.
         let ind = self.indent();
         let mut code = String::new();
-        // Optional call trace (env GCRECOMP_TRACE) to see the boot's actual path.
-        code.push_str(&format!(
-            "{ind}gcrecomp_core::runtime::trace_call(0x{:08X}u32);\n",
-            func_start
-        ));
         // Watchdog check, once per call: bounds total recompiled work so a call
         // into recompiled code always returns (it may spin on unemulated hw).
         code.push_str(&format!(
-            "{ind}if gcrecomp_core::runtime::out_of_budget() {{ return Ok(Some(ctx.get_register(3))); }}\n"
+            "{ind}if gcrecomp_core::runtime::out_of_budget() {{ anyhow::bail!(\"Guest watchdog expired at entry 0x{entry:08X}, LR={{:#010x}}\", ctx.lr); }}\n"
         ));
-        code.push_str(&format!("{ind}let mut __blk: u32 = 0;\n"));
+        code.push_str(&format!(
+            "{ind}gcrecomp_core::runtime::trace_call(0x{entry:08X}u32);\n"
+        ));
         code.push_str(&format!("{ind}let mut __steps: u64 = 0;\n"));
-        code.push_str(&format!("{ind}loop {{\n"));
         // Loop guard: per-function hard cap, plus a cheap watchdog poll every 64K
         // iterations so a spinning loop bails promptly once the deadline passes.
+        let addresses = leader_vec
+            .iter()
+            .map(|address| format!("0x{address:08X}u32"))
+            .collect::<Vec<_>>()
+            .join(", ");
         code.push_str(&format!(
-            "{ind}__steps += 1; if __steps > 8_000_000 || (__steps & 0xFFFF == 0 && gcrecomp_core::runtime::out_of_budget()) {{ return Ok(Some(ctx.get_register(3))); }}\n"
+            "{ind}const BLOCKS: &[u32] = &[{addresses}];\n{ind}let mut __blk = ctx.take_resume_block(BLOCKS, 0x{entry:08X});\n{ind}loop {{\n"
+        ));
+        code.push_str(&format!(
+            "{ind}__steps += 1; if __steps > 8_000_000 || (__steps & 0xFFFF == 0 && gcrecomp_core::runtime::out_of_budget()) {{ let pc = BLOCKS[__blk as usize]; anyhow::bail!(\"Guest execution limit exceeded in 0x{entry:08X} at {{pc:#010x}} after {{__steps}} blocks, LR={{:#010x}}\", ctx.lr); }}\n{ind}if __steps & 0xFF == 0 {{ let stack = ctx.get_register(1); if let Err(error) = gcrecomp_core::runtime::poll_guest_interrupt(0x{entry:08X}, BLOCKS[__blk as usize], ctx, memory, call_function_by_address) {{ __blk = gcrecomp_core::runtime::resume_guest_block(error, BLOCKS, stack, ctx.get_register(1))?; continue; }} }}\n"
         ));
         code.push_str(&format!("{ind}match __blk {{\n"));
 
         for (bi, block) in blocks.iter().enumerate() {
+            // Each block may have multiple incoming edges. The last emitted
+            // block's register values say nothing about this block's inputs.
+            self.register_values.clear();
             code.push_str(&format!("{ind}{bi}u32 => {{\n"));
             let last = block.len().saturating_sub(1);
+            let next = block_of.get(&block[last].address.wrapping_add(4)).copied();
             let mut terminated = false;
             for (i, inst) in block.iter().enumerate() {
                 let is_branch =
                     matches!(inst.instruction.instruction_type, InstructionType::Branch);
                 if i == last && is_branch {
-                    code.push_str(&self.emit_terminator(inst, bi, n, &block_of));
+                    let targets =
+                        local_jumps.and_then(|jumps| jumps.get(&inst.address).map(Vec::as_slice));
+                    code.push_str(&self.emit_terminator(entry, inst, next, &block_of, targets));
                     terminated = true;
                 } else {
                     match self.generate_instruction(inst) {
@@ -185,8 +232,8 @@ impl CodeGenerator {
                 }
             }
             if !terminated {
-                if bi + 1 < n {
-                    code.push_str(&format!("{ind}__blk = {}u32;\n", bi + 1));
+                if let Some(next) = next {
+                    code.push_str(&format!("{ind}__blk = {next}u32;\n"));
                 } else {
                     code.push_str(&format!("{ind}return Ok(Some(ctx.get_register(3)));\n"));
                 }
@@ -225,25 +272,45 @@ impl CodeGenerator {
     /// (bl), or return. `cur` is the current block index, `n` the block count.
     fn emit_terminator(
         &mut self,
+        entry: u32,
         inst: &DecodedInstruction,
-        cur: usize,
-        n: usize,
+        next: Option<usize>,
         block_of: &HashMap<u32, usize>,
+        local_targets: Option<&[u32]>,
     ) -> String {
         let ind = self.indent();
         let raw = inst.raw;
         let primary = raw >> 26;
-        let next = if cur + 1 < n {
-            format!("__blk = {}u32;", cur + 1)
+        let next = if let Some(next) = next {
+            format!("__blk = {next}u32;")
         } else {
             "return Ok(Some(ctx.get_register(3)));".to_string()
         };
         let ret = "return Ok(Some(ctx.get_register(3)));".to_string();
+        let linked_dispatch = |target: &str| {
+            let remember = if block_of.contains_key(&inst.address.wrapping_add(4)) {
+                format!(
+                    "ctx.remember_continuation(0x{:08X}, 0x{entry:08X}); ",
+                    inst.address.wrapping_add(4)
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                "{remember}let stack = ctx.get_register(1); match gcrecomp_core::runtime::finish_guest_call(call_function_by_address({target}, ctx, memory), 0x{resume:08X}u32, stack, ctx.get_register(1)) {{ Ok(Some(rv)) => ctx.set_register(3, rv), Ok(None) => (), Err(error) => {{ __blk = gcrecomp_core::runtime::resume_guest_block(error, BLOCKS, stack, ctx.get_register(1))?; continue; }} }}",
+                resume = inst.address.wrapping_add(4)
+            )
+        };
+        let dispatch = |tgt: u32| {
+            format!(
+                "if let Some(rv) = call_function_by_address(0x{tgt:08X}u32, ctx, memory)? {{ ctx.set_register(3, rv); }}"
+            )
+        };
         let call = |tgt: u32| {
             format!(
-                "ctx.lr = 0x{:08X}u32; if let Ok(Some(rv)) = call_function_by_address(0x{:08X}u32, ctx, memory) {{ ctx.set_register(3, rv); }}",
-                inst.address.wrapping_add(4),
-                tgt
+                "ctx.lr = 0x{resume:08X}u32; {dispatch}",
+                dispatch = linked_dispatch(&format!("0x{tgt:08X}u32")),
+                resume = inst.address.wrapping_add(4)
             )
         };
 
@@ -264,7 +331,7 @@ impl CodeGenerator {
                     format!("{ind}__blk = {tb}u32;\n") // intra-function jump
                 } else {
                     // Tail call out of the function, then return.
-                    format!("{ind}{} {ret}\n", call(target))
+                    format!("{ind}{} {ret}\n", dispatch(target))
                 }
             }
             16 => {
@@ -311,6 +378,9 @@ impl CodeGenerator {
                 // Register-indirect branches: bclr (xo=16 — return via LR) and bctr
                 // (xo=528 — branch to CTR: function pointers, C++ vtables, etc.).
                 let xo = (raw >> 1) & 0x3FF;
+                if xo == 50 {
+                    return format!("{ind}return ctx.return_from_interrupt(memory, call_function_by_address);\n");
+                }
                 let bo = (raw >> 21) & 0x1F;
                 let bi = (raw >> 16) & 0x1F;
                 let lk = raw & 1;
@@ -325,24 +395,37 @@ impl CodeGenerator {
                     )
                 };
                 let action = if xo == 528 {
-                    // bctr/bctrl: dispatch through CTR via the function table. Handles
-                    // indirect calls/virtual dispatch; intra-function computed gotos
-                    // (jump tables) fall through to the dispatcher's unknown-addr path.
                     if lk != 0 {
                         format!(
-                            "ctx.lr = 0x{:08X}u32; if let Ok(Some(rv)) = call_function_by_address(ctx.ctr, ctx, memory) {{ ctx.set_register(3, rv); }} {next}",
-                            inst.address.wrapping_add(4)
+                            "ctx.lr = 0x{resume:08X}u32; {dispatch} {next}",
+                            dispatch = linked_dispatch("ctx.ctr & !3"),
+                            resume = inst.address.wrapping_add(4)
                         )
                     } else {
-                        "if let Ok(Some(rv)) = call_function_by_address(ctx.ctr, ctx, memory) { ctx.set_register(3, rv); } return Ok(Some(ctx.get_register(3)));".to_string()
+                        let dispatch = "if let Some(rv) = call_function_by_address(ctx.ctr & !3, ctx, memory)? { ctx.set_register(3, rv); } return Ok(Some(ctx.get_register(3)));";
+                        if let Some(targets) = local_targets {
+                            let mut action = String::from("match ctx.ctr & !3 { ");
+                            for target in targets {
+                                if let Some(block) = block_of.get(target) {
+                                    action.push_str(&format!(
+                                        "0x{target:08X}u32 => __blk = {block}u32, "
+                                    ));
+                                }
+                            }
+                            action.push_str(&format!("_ => {{ {dispatch} }} }}"));
+                            action
+                        } else {
+                            dispatch.to_string()
+                        }
                     }
                 } else if lk != 0 {
                     // bclrl/blrl: indirect CALL via LR (target = LR, then LR := next).
                     // Common after `mtlr`. Treating this as a plain return (the old
                     // behavior) silently skipped these calls during boot.
                     format!(
-                        "{{ let __t = ctx.lr; ctx.lr = 0x{:08X}u32; if let Ok(Some(rv)) = call_function_by_address(__t, ctx, memory) {{ ctx.set_register(3, rv); }} }} {next}",
-                        inst.address.wrapping_add(4)
+                        "{{ let __t = ctx.lr & !3; ctx.lr = 0x{resume:08X}u32; {dispatch} }} {next}",
+                        dispatch = linked_dispatch("__t"),
+                        resume = inst.address.wrapping_add(4)
                     )
                 } else {
                     // bclr/blr: return to the caller (the Rust function return).
@@ -395,11 +478,8 @@ impl CodeGenerator {
             InstructionType::Arithmetic => {
                 code.push_str(&self.generate_arithmetic(inst)?);
             }
-            InstructionType::Load => {
-                code.push_str(&self.generate_load(inst)?);
-            }
-            InstructionType::Store => {
-                code.push_str(&self.generate_store(inst)?);
+            InstructionType::Load | InstructionType::Store => {
+                code.push_str(&self.generate_integer_transfer(inst)?);
             }
             InstructionType::Branch => {
                 code.push_str(&self.generate_branch(inst)?);
@@ -437,6 +517,124 @@ impl CodeGenerator {
     fn generate_arithmetic(&mut self, inst: &DecodedInstruction) -> Result<String> {
         let mut code = String::new();
 
+        let opcode = inst.instruction.opcode;
+        let xop = (inst.raw >> 1) & 1023;
+        let xo = xop & 511;
+        if opcode == 31 && matches!(xo, 8 | 10 | 40 | 74 | 104 | 106 | 136 | 138 | 202 | 234 | 266) {
+            let dest = ((inst.raw >> 21) & 31) as u8;
+            let ra = (inst.raw >> 16) & 31;
+            let rb = (inst.raw >> 11) & 31;
+            let subtract = matches!(xo, 8 | 40 | 74 | 104 | 106 | 136);
+            let left = format!("{}ctx.get_register({ra})", if subtract { "!" } else { "" });
+            let right = match xo {
+                74 | 104 | 202 => "0".to_owned(),
+                106 | 234 => "u32::MAX".to_owned(),
+                _ => format!("ctx.get_register({rb})"),
+            };
+            let carry_in = match xo {
+                8 | 40 | 104 => "1",
+                10 | 266 => "0",
+                _ => "(ctx.xer >> 29) & 1",
+            };
+            let update_carry = !matches!(xo, 40 | 104 | 266);
+            let update_overflow = xop & 512 != 0;
+            let record = if inst.raw & 1 != 0 {
+                " ctx.record_integer_result(value);"
+            } else {
+                ""
+            };
+            self.set_register_value(dest, RegisterValue::Unknown);
+            let expression = match (xo, update_overflow) {
+                (40, false) => format!("{right}.wrapping_sub(ctx.get_register({ra}))"),
+                (104, false) => format!("ctx.get_register({ra}).wrapping_neg()"),
+                (266, false) => format!("{left}.wrapping_add({right})"),
+                _ => format!(
+                    "ctx.integer_sum({left}, {right}, {carry_in}, {update_carry}, {update_overflow})"
+                ),
+            };
+            return Ok(format!(
+                "{}{{ let value = {expression}; ctx.set_register({dest}, value);{record} }}\n",
+                self.indent()
+            ));
+        }
+        if opcode == 31 && matches!(xop, 28 | 60 | 124 | 284 | 316 | 412 | 444 | 476) {
+            let rs = (inst.raw >> 21) & 31;
+            let ra = (inst.raw >> 16) as u8 & 31;
+            let rb = (inst.raw >> 11) & 31;
+            let left = format!("ctx.get_register({rs})");
+            let right = format!("ctx.get_register({rb})");
+            let expression = match xop {
+                28 => format!("{left} & {right}"),
+                60 => format!("{left} & !{right}"),
+                124 => format!("!({left} | {right})"),
+                284 => format!("!({left} ^ {right})"),
+                316 => format!("{left} ^ {right}"),
+                412 => format!("{left} | !{right}"),
+                444 => format!("{left} | {right}"),
+                _ => format!("!({left} & {right})"),
+            };
+            self.set_register_value(ra, RegisterValue::Unknown);
+            let record = if inst.raw & 1 != 0 {
+                " ctx.record_integer_result(value);"
+            } else {
+                ""
+            };
+            return Ok(format!(
+                "{}{{ let value = {expression}; ctx.set_register({ra}, value);{record} }}\n",
+                self.indent()
+            ));
+        }
+        if matches!(opcode, 12 | 13) {
+            let dest = ((inst.raw >> 21) & 31) as u8;
+            let source = (inst.raw >> 16) & 31;
+            let immediate = inst.raw as i16 as i32 as u32;
+            let record = if opcode == 13 {
+                " ctx.record_integer_result(value);"
+            } else {
+                ""
+            };
+            self.set_register_value(dest, RegisterValue::Unknown);
+            return Ok(format!(
+                "{}{{ let (value, carry) = ctx.get_register({source}).overflowing_add({immediate}u32); ctx.xer = (ctx.xer & !(1u32 << 29)) | ((carry as u32) << 29); ctx.set_register({dest}, value);{record} }}\n",
+                self.indent()));
+        }
+        if matches!(opcode, 14 | 15 | 24..=29) {
+            let first = (inst.raw >> 21) as u8 & 31;
+            let second = (inst.raw >> 16) as u8 & 31;
+            let immediate = inst.raw as u16;
+            let (dest, expression) = if opcode >= 24 {
+                let value = if opcode & 1 != 0 {
+                    u32::from(immediate) << 16
+                } else {
+                    u32::from(immediate)
+                };
+                let op = match opcode {
+                    24 | 25 => "|",
+                    26 | 27 => "^",
+                    _ => "&",
+                };
+                (second, format!("ctx.get_register({first}) {op} {value}u32"))
+            } else {
+                let value = if opcode == 15 {
+                    u32::from(immediate) << 16
+                } else {
+                    immediate as i16 as i32 as u32
+                };
+                let expression = if second == 0 {
+                    format!("{value}u32")
+                } else {
+                    format!("ctx.get_register({second}).wrapping_add({value}u32)")
+                };
+                (first, expression)
+            };
+            self.set_register_value(dest, RegisterValue::Unknown);
+            return Ok(if matches!(opcode, 28 | 29) {
+                format!("{}{{ let value = {expression}; ctx.set_register({dest}, value); ctx.record_integer_result(value); }}\n", self.indent())
+            } else {
+                format!("{}ctx.set_register({dest}, {expression});\n", self.indent())
+            });
+        }
+
         // Unary X-form opcode-31 ops (operands `RA, RS`). These don't fit the
         // binary `rt = ra OP rb` shape below; decode the register fields straight
         // from the raw word. cntlzw was being mistranslated as an add, which broke
@@ -452,11 +650,15 @@ impl CodeGenerator {
                 _ => None,
             };
             if let Some(expr) = unary {
+                self.set_register_value(ra as u8, RegisterValue::Unknown);
+                let record = if inst.raw & 1 != 0 {
+                    " ctx.record_integer_result(value);"
+                } else {
+                    ""
+                };
                 return Ok(format!(
-                    "{}ctx.set_register({}, {});\n",
-                    self.indent(),
-                    ra,
-                    expr
+                    "{}{{ let value = {expr}; ctx.set_register({ra}, value);{record} }}\n",
+                    self.indent()
                 ));
             }
         }
@@ -476,28 +678,20 @@ impl CodeGenerator {
         };
 
         // Determine operation based on opcode and extended opcode.
-        // Primary opcodes 12-15 are all add-immediate forms (addic/addic./addi/addis);
-        // the immediate carries the operand, so they're all `+`. `.` forms set CR0.
+        // addic. updates CR0.
         let (op, update_cr) = match inst.instruction.opcode {
             7 => ("*", false),   // mulli
             8 => ("rsb", false), // subfic: rt = simm - ra (reverse subtract)
-            12 => ("+", false),  // addic
-            13 => ("+", true),   // addic.
-            14 => ("+", false),  // addi
-            15 => ("+", false),  // addis
             31 => {
                 // Extended opcode - decode from instruction
                 let ext_opcode = (inst.raw >> 1) & 0x3FF;
                 match ext_opcode {
-                    266 | 10 => ("+", false),  // add / addc
-                    40 => ("rsb", false),      // subf: rt = rb - ra
                     28 => ("&", false),        // and
                     444 => ("|", false),       // or
                     316 => ("^", false),       // xor
                     235 | 75 => ("*", false),  // mullw / mulhw
                     233 => ("*", false),       // mulhw (dup)
                     459 | 491 => ("/", false), // divwu / divw
-                    104 => ("/", false),       // divw (legacy table)
                     536 => (">>", false),      // srw
                     24 => ("<<", false),       // slw
                     792 => (">>", false),      // sraw
@@ -597,106 +791,97 @@ impl CodeGenerator {
         self.register_values.insert(reg, value);
     }
 
-    fn generate_load(&mut self, inst: &DecodedInstruction) -> Result<String> {
-        let mut code = String::new();
-
-        if inst.instruction.operands.len() < 3 {
-            anyhow::bail!("Load instruction requires 3 operands");
-        }
-
-        let rt_reg = match &inst.instruction.operands[0] {
-            Operand::Register(r) => *r,
-            _ => anyhow::bail!("First operand must be a register"),
-        };
-
-        let ra_reg = match &inst.instruction.operands[1] {
-            Operand::Register(r) => *r,
-            _ => anyhow::bail!("Second operand must be a register"),
-        };
-
-        let offset = match &inst.instruction.operands[2] {
-            Operand::Immediate(i) => *i as i32,
-            _ => 0,
-        };
-
-        // Optimize: if base address is constant, compute address at compile time
-        let base_value = self.get_register_value(ra_reg);
-        if let Some(RegisterValue::Constant(base)) = base_value {
-            let addr = base.wrapping_add(offset as u32);
-            code.push_str(&self.indent());
-            code.push_str(&format!(
-                "let value = memory.read_u32(0x{:08X}u32).unwrap_or(0u32); // Optimized: constant address\n",
-                addr
-            ));
+    fn generate_integer_transfer(&mut self, inst: &DecodedInstruction) -> Result<String> {
+        let word = inst.raw;
+        let opcode = word >> 26;
+        let register = ((word >> 21) & 31) as u8;
+        let base = ((word >> 16) & 31) as u8;
+        let load = matches!(inst.instruction.instruction_type, InstructionType::Load);
+        let (width, update, signed) = if opcode == 31 {
+            match (word >> 1) & 1023 {
+                23 | 151 => (32, false, false),
+                55 | 183 => (32, true, false),
+                87 | 215 => (8, false, false),
+                119 | 247 => (8, true, false),
+                279 | 407 => (16, false, false),
+                311 | 439 => (16, true, false),
+                343 => (16, false, true),
+                375 => (16, true, true),
+                _ => anyhow::bail!("Unsupported indexed integer transfer"),
+            }
         } else {
-            code.push_str(&self.indent());
-            code.push_str(&format!(
-                "let addr = ctx.get_register({}) as u32 + {}i32 as u32;\n",
-                ra_reg, offset
-            ));
-            code.push_str(&self.indent());
-            code.push_str("let value = memory.read_u32(addr).unwrap_or(0u32);\n");
-        }
-
-        code.push_str(&self.indent());
-        code.push_str(&format!("ctx.set_register({}, value);\n", rt_reg));
-        self.set_register_value(rt_reg, RegisterValue::Unknown);
-
-        Ok(code)
-    }
-
-    fn generate_store(&mut self, inst: &DecodedInstruction) -> Result<String> {
-        let mut code = String::new();
-
-        if inst.instruction.operands.len() < 3 {
-            anyhow::bail!("Store instruction requires 3 operands");
-        }
-
-        let rs_reg = match &inst.instruction.operands[0] {
-            Operand::Register(r) => *r,
-            _ => anyhow::bail!("First operand must be a register"),
+            match opcode {
+                32..=45 => {
+                    let width = match opcode {
+                        32 | 33 | 36 | 37 => 32,
+                        34 | 35 | 38 | 39 => 8,
+                        _ => 16,
+                    };
+                    (width, opcode & 1 != 0, matches!(opcode, 42 | 43))
+                }
+                46 | 47 => (32, false, false),
+                _ => anyhow::bail!("Unsupported integer transfer"),
+            }
         };
-
-        let ra_reg = match &inst.instruction.operands[1] {
-            Operand::Register(r) => *r,
-            _ => anyhow::bail!("Second operand must be a register"),
-        };
-
-        let offset = match &inst.instruction.operands[2] {
-            Operand::Immediate(i) => *i as i32,
-            _ => 0,
-        };
-
-        // Optimize: if base address is constant, compute address at compile time
-        let base_value = self.get_register_value(ra_reg);
-        let value_expr = if let Some(RegisterValue::Constant(val)) = self.get_register_value(rs_reg)
-        {
-            format!("{}u32", val)
+        anyhow::ensure!(
+            !update || base != 0 && (!load || base != register),
+            "Invalid update registers"
+        );
+        let displacement = if opcode == 31 {
+            format!("ctx.get_register({})", (word >> 11) & 31)
         } else {
-            format!("ctx.get_register({})", rs_reg)
+            format!("{}u32", word as i16 as i32 as u32)
         };
-
-        if let Some(RegisterValue::Constant(base)) = base_value {
-            let addr = base.wrapping_add(offset as u32);
-            code.push_str(&self.indent());
-            code.push_str(&format!(
-                "memory.write_u32(0x{:08X}u32, {}).unwrap_or(()); // Optimized: constant address\n",
-                addr, value_expr
-            ));
+        let address = if base == 0 {
+            displacement
         } else {
-            code.push_str(&self.indent());
-            code.push_str(&format!(
-                "let addr = ctx.get_register({}) as u32 + {}i32 as u32;\n",
-                ra_reg, offset
-            ));
-            code.push_str(&self.indent());
-            code.push_str(&format!(
-                "memory.write_u32(addr, {}).unwrap_or(());\n",
-                value_expr
+            format!("ctx.get_register({base}).wrapping_add({displacement})")
+        };
+        let ind = self.indent();
+        if matches!(opcode, 46 | 47) {
+            let operation = if load {
+                "ctx.set_register(reg, memory.read_u32(addr).unwrap_or(0));"
+            } else {
+                "let _ = memory.write_u32(addr, ctx.get_register(reg));"
+            };
+            if load {
+                for reg in register..32 {
+                    self.set_register_value(reg, RegisterValue::Unknown);
+                }
+            }
+            return Ok(format!(
+                "{ind}{{ let mut addr = {address}; for reg in {register}u8..32 {{ {operation} addr = addr.wrapping_add(4); }} }}\n"
             ));
         }
-
-        Ok(code)
+        let operation = if load {
+            self.set_register_value(register, RegisterValue::Unknown);
+            let extend = if signed {
+                " as i16 as i32 as u32"
+            } else if width != 32 {
+                " as u32"
+            } else {
+                ""
+            };
+            format!(
+                "ctx.set_register({register}, memory.read_u{width}(addr).unwrap_or(0){extend});"
+            )
+        } else {
+            let cast = if width == 32 {
+                String::new()
+            } else {
+                format!(" as u{width}")
+            };
+            format!("let _ = memory.write_u{width}(addr, ctx.get_register({register}){cast});")
+        };
+        let update_base = if update {
+            self.set_register_value(base, RegisterValue::Unknown);
+            format!(" ctx.set_register({base}, addr);")
+        } else {
+            String::new()
+        };
+        Ok(format!(
+            "{ind}{{ let addr = {address}; {operation}{update_base} }}\n"
+        ))
     }
 
     fn generate_branch(&mut self, inst: &DecodedInstruction) -> Result<String> {
@@ -737,7 +922,7 @@ impl CodeGenerator {
                     ));
                     code.push_str(&self.indent());
                     code.push_str(&format!(
-                        "if let Ok(Some(rv)) = call_function_by_address(0x{:08X}u32, ctx, memory) {{ ctx.set_register(3, rv); }}\n",
+                        "if let Some(rv) = call_function_by_address(0x{:08X}u32, ctx, memory)? {{ ctx.set_register(3, rv); }}\n",
                         target
                     ));
                 } else {
@@ -962,10 +1147,15 @@ impl CodeGenerator {
                 _ => anyhow::bail!("Operand must be register"),
             };
             code.push_str(&self.indent());
-            code.push_str(&format!(
-                "ctx.set_register({}, ctx.cr); // Move from/to condition register\n",
-                reg
-            ));
+            if (inst.raw >> 1) & 1023 == 144 {
+                let fields = (inst.raw >> 12) & 0xFF;
+                code.push_str(&format!(
+                    "ctx.set_cr_fields({fields}, ctx.get_register({reg}));\n"
+                ));
+            } else {
+                self.set_register_value(reg, RegisterValue::Unknown);
+                code.push_str(&format!("ctx.set_register({reg}, ctx.cr);\n"));
+            }
         } else if inst.instruction.operands.len() == 3 {
             // CR logical operations (crand, cror, etc.)
             let bt = match &inst.instruction.operands[0] {
@@ -1038,36 +1228,32 @@ impl CodeGenerator {
     }
 
     fn generate_shift(&mut self, inst: &DecodedInstruction) -> Result<String> {
-        let mut code = String::new();
-
-        if inst.instruction.operands.len() < 3 {
-            anyhow::bail!("Shift instruction requires at least 3 operands");
-        }
-
-        let rs = match &inst.instruction.operands[0] {
-            Operand::Register(r) => *r,
-            _ => anyhow::bail!("First operand must be register"),
+        let word = inst.raw;
+        let xo = (word >> 1) & 1023;
+        let source = (word >> 21) & 31;
+        let dest = ((word >> 16) & 31) as u8;
+        let amount = (word >> 11) & 31;
+        let shift = if xo == 824 {
+            format!("{amount}u32")
+        } else {
+            format!("ctx.get_register({amount}) & 63")
         };
-        let ra = match &inst.instruction.operands[1] {
-            Operand::Register(r) => *r,
-            _ => anyhow::bail!("Second operand must be register"),
+        let expr = match xo {
+            24 => "source.checked_shl(shift).unwrap_or(0)",
+            536 => "source.checked_shr(shift).unwrap_or(0)",
+            792 | 824 => "ctx.shift_right_arithmetic_word(source, shift)",
+            _ => anyhow::bail!("Unsupported word shift"),
         };
-        // Shift amount: either an immediate (masked to 5 bits) or a register value.
-        // ponytail: always emit `<< (amount & 0x1F)` — masking avoids shift-overflow
-        // panics; direction (<< vs >>) would need an opcode check, left for later.
-        let sh_expr = match &inst.instruction.operands[2] {
-            Operand::ShiftAmount(s) => format!("{}u32", (*s as u32) & 0x1F),
-            Operand::Register(r) => format!("(ctx.get_register({}) & 0x1F)", r),
-            _ => anyhow::bail!("Third operand must be shift amount or register"),
+        let record = if word & 1 != 0 {
+            " ctx.record_integer_result(value);"
+        } else {
+            ""
         };
-
-        code.push_str(&self.indent());
-        code.push_str(&format!(
-            "ctx.set_register({}, ctx.get_register({}) << {});\n",
-            ra, rs, sh_expr
-        ));
-
-        Ok(code)
+        self.set_register_value(dest, RegisterValue::Unknown);
+        Ok(format!(
+            "{}{{ let source = ctx.get_register({source}); let shift = {shift}; let value = {expr}; ctx.set_register({dest}, value);{record} }}\n",
+            self.indent()
+        ))
     }
 
     fn generate_rotate(&mut self, inst: &DecodedInstruction) -> Result<String> {
@@ -1086,7 +1272,10 @@ impl CodeGenerator {
             _ => anyhow::bail!("Second operand must be register"),
         };
         let sh = match &inst.instruction.operands[2] {
-            Operand::ShiftAmount(s) => *s,
+            Operand::ShiftAmount(s) => format!("{s}u32"),
+            Operand::Register(r) if inst.instruction.opcode == 23 => {
+                format!("ctx.get_register({r})")
+            }
             _ => anyhow::bail!("Third operand must be shift amount"),
         };
         let mask = match &inst.instruction.operands[3] {
@@ -1094,15 +1283,20 @@ impl CodeGenerator {
             _ => anyhow::bail!("Fourth operand must be mask"),
         };
 
-        code.push_str(&self.indent());
+        let merge = if inst.instruction.opcode == 20 {
+            format!(" | (ctx.get_register({ra}) & !0x{mask:08X}u32)")
+        } else {
+            String::new()
+        };
+        let record = if inst.raw & 1 != 0 {
+            " ctx.record_integer_result(value);"
+        } else {
+            ""
+        };
         code.push_str(&format!(
-            "let rotated = ctx.get_register({}).rotate_left({} as u32);\n",
-            rs, sh
-        ));
-        code.push_str(&self.indent());
-        code.push_str(&format!("let masked = rotated & 0x{:08X}u32;\n", mask));
-        code.push_str(&self.indent());
-        code.push_str(&format!("ctx.set_register({}, masked);\n", ra));
+            "{}{{ let value = (ctx.get_register({rs}).rotate_left({sh}) & 0x{mask:08X}u32){merge}; ctx.set_register({ra}, value);{record} }}\n",
+            self.indent()));
+        self.set_register_value(ra, RegisterValue::Unknown);
 
         Ok(code)
     }
@@ -1115,14 +1309,39 @@ impl CodeGenerator {
         // EVERY bctr/bctrl (function pointers, vtables, the C++ constructor loop).
         if inst.instruction.opcode == 31 {
             let ext = (inst.raw >> 1) & 0x3FF;
+            let reg = ((inst.raw >> 21) & 31) as u8;
+            let spr = ((inst.raw >> 16) & 31) | (((inst.raw >> 11) & 31) << 5);
+            let ind = self.indent();
+            match ext {
+                83 => {
+                    self.set_register_value(reg, RegisterValue::Unknown);
+                    return Ok(format!("{ind}ctx.set_register({reg}, ctx.msr);\n"));
+                }
+                146 => return Ok(format!("{ind}ctx.msr = ctx.get_register({reg});\n")),
+                371 if matches!(spr, 268 | 269) => {
+                    self.set_register_value(reg, RegisterValue::Unknown);
+                    let shift = if spr == 268 { 0 } else { 32 };
+                    return Ok(format!(
+                        "{ind}ctx.set_register({reg}, (ctx.timebase() >> {shift}) as u32);\n"
+                    ));
+                }
+                _ => {}
+            }
             if ext == 467 || ext == 339 {
-                let reg = (inst.raw >> 21) & 0x1F; // RS (mtspr) / RT (mfspr)
-                                                   // SPR number: the 10-bit field's two 5-bit halves are swapped.
-                let spr = ((inst.raw >> 16) & 0x1F) | (((inst.raw >> 11) & 0x1F) << 5);
+                if ext == 339 {
+                    self.set_register_value(reg, RegisterValue::Unknown);
+                }
+                let gqr;
                 let field = match spr {
                     1 => Some("xer"),
                     8 => Some("lr"),
                     9 => Some("ctr"),
+                    26 => Some("srr0"),
+                    27 => Some("srr1"),
+                    912..=919 => {
+                        gqr = format!("gqr[{}]", spr - 912);
+                        Some(gqr.as_str())
+                    }
                     _ => None,
                 };
                 return Ok(if ext == 467 {

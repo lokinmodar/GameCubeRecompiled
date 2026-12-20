@@ -17,13 +17,15 @@ The script is automatically executed by GCRecomp when analyzing a DOL file. It c
 
 The script generates three JSON files in the directory specified by `GHIDRA_EXPORT_DIR` environment variable (default: `/tmp/ghidra_export`):
 
-- **functions.json**: All function information including parameters, return types, local variables, and basic blocks
+- **functions.json**: Function metadata and exact body ranges. Each range has a numeric `start` and exclusive `end`, and may precede the function's `address`. The `size` field counts all bytes in the body.
 - **symbols.json**: All symbols (functions, data, labels) with addresses and namespaces
 - **decompiled.json**: Decompiled C code for each function
 
+The headless recompilation path sets `GHIDRA_EXPORT_METADATA_ONLY=1` because code generation uses the DOL instructions and function metadata. A manual export can still include decompiled C.
+
 ### Requirements
 
-- Ghidra with Python scripting enabled
+- Ghidra with PyGhidra installed in the Python environment used by GCRecomp
 - Analyzed binary (run Auto Analyze first)
 
 ### Customization
