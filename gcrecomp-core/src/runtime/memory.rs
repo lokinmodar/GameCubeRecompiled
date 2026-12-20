@@ -244,7 +244,7 @@ impl MemoryManager {
         &self.ram
     }
 
-    pub fn attach_gx_output(&mut self, output: std::sync::mpsc::SyncSender<Vec<gx::Command>>) {
+    pub fn attach_gx_output(&mut self, output: std::sync::mpsc::SyncSender<gx::DrawBatch>) {
         self.gx.attach(output);
     }
 
@@ -438,6 +438,7 @@ impl MemoryManager {
         &mut self,
         elapsed: std::time::Duration,
     ) -> Result<bool> {
+        self.gx.poll();
         self.video.advance(&mut self.io_regs, elapsed);
         Ok(self.read_io_u32(video::PI_CAUSE)? & self.read_io_u32(video::PI_MASK)? != 0)
     }
@@ -670,7 +671,12 @@ mod tests {
         memory.write_u16(gx::PORT, 0x4f12)?;
         memory.write_u64(gx::PORT, 0x3456_6145_0000_0200)?;
         let batch = receive.try_recv()?;
-        assert!(matches!(batch.as_slice(), [gx::Command::Bp(0x4f, 0x123456), gx::Command::Bp(0x45, 2)]));
+        assert!(matches!(batch.commands.as_slice(), [gx::Command::Bp(0x4f, 0x123456), gx::Command::Bp(0x45, 2)]));
+        memory.write_u16(gx::PE_CONTROL, 2)?;
+        memory.write_u32(video::PI_MASK, 0x400)?;
+        assert!(!memory.external_interrupt_pending(std::time::Duration::ZERO)?);
+        batch.complete.send(())?;
+        assert!(memory.external_interrupt_pending(std::time::Duration::ZERO)?);
         Ok(())
     }
 

@@ -6,9 +6,11 @@ mod assets;
 
 use anyhow::Result;
 use gcrecomp_core::runtime::context::CpuContext;
+use gcrecomp_core::runtime::gx::DrawBatch;
 use gcrecomp_core::runtime::memory::MemoryManager;
 use gcrecomp_core::runtime::sdk::os::OsState;
 use log::info;
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::Arc;
 use winit::application::ApplicationHandler;
 use winit::event::{KeyEvent, WindowEvent};
@@ -20,7 +22,9 @@ struct GameApp {
     window: Option<Arc<Window>>,
     runtime: Option<gcrecomp_runtime::runtime::Runtime>,
     /// The recompiled execution's RAM, persisted so the renderer can read the XFB.
-    memory: MemoryManager,
+    memory: Option<MemoryManager>,
+    guest: Option<std::thread::JoinHandle<MemoryManager>>,
+    gx: Option<Receiver<DrawBatch>>,
     menu_visible: bool,
     /// External framebuffer (XFB) location/size to present, configurable via env.
     xfb_addr: u32,
@@ -30,7 +34,30 @@ struct GameApp {
 
 impl GameApp {
     fn new() -> Self {
+        let env_u32 = |key: &str, default| {
+            std::env::var(key)
+                .ok()
+                .and_then(|s| parse_u32(&s))
+                .unwrap_or(default)
+        };
+        Self {
+            window: None,
+            runtime: None,
+            memory: None,
+            guest: None,
+            gx: None,
+            menu_visible: false,
+            xfb_addr: 0x8000_0000,
+            xfb_w: env_u32("GCRECOMP_XFB_W", 640),
+            xfb_h: env_u32("GCRECOMP_XFB_H", 480),
+        }
+    }
+
+    fn run_guest(output: Option<SyncSender<DrawBatch>>) -> MemoryManager {
         let mut memory = MemoryManager::new();
+        if let Some(output) = output {
+            memory.attach_gx_output(output);
+        }
         let mut os_state = OsState::new();
         let mut ctx = CpuContext::new();
 
@@ -70,13 +97,10 @@ impl GameApp {
             Err(_) => log::warn!("Recompiled entry 0x{:08X} panicked (contained)", entry),
         }
 
-        let env_u32 = |k: &str, d: u32| {
-            std::env::var(k)
-                .ok()
-                .and_then(|s| parse_u32(&s))
-                .unwrap_or(d)
-        };
+        memory
+    }
 
+    fn finish_guest(&mut self, memory: MemoryManager) {
         // Did the recompiled boot program the VI framebuffer register (VI_TFBL,
         // 0xCC00201C)? If so, that's the real XFB address. The register stores the
         // physical address or its 32-byte page number in the low 24 bits.
@@ -99,21 +123,13 @@ impl GameApp {
             info!("VI framebuffer register not programmed by boot; using default/env XFB");
         }
         // Priority: explicit env override > VI register > start of MEM1.
-        let xfb_addr = std::env::var("GCRECOMP_XFB")
+        self.xfb_addr = std::env::var("GCRECOMP_XFB")
             .ok()
             .and_then(|s| parse_u32(&s))
             .or(vi_xfb)
             .unwrap_or(0x8000_0000);
 
-        Self {
-            window: None,
-            runtime: None,
-            memory,
-            menu_visible: false,
-            xfb_addr,
-            xfb_w: env_u32("GCRECOMP_XFB_W", 640),
-            xfb_h: env_u32("GCRECOMP_XFB_H", 480),
-        }
+        self.memory = Some(memory);
     }
 }
 
@@ -179,6 +195,7 @@ impl ApplicationHandler for GameApp {
             Ok(w) => Arc::new(w),
             Err(e) => {
                 log::warn!("No window ({e}); exiting event loop (headless).");
+                Self::run_guest(None);
                 event_loop.exit();
                 return;
             }
@@ -206,6 +223,25 @@ impl ApplicationHandler for GameApp {
             log::warn!("Audio init failed (continuing without audio): {e}");
         }
         info!("Runtime initialized");
+
+        let output = if runtime.renderer_mut().is_some() {
+            let (send, receive) = mpsc::sync_channel(2);
+            self.gx = Some(receive);
+            Some(send)
+        } else {
+            None
+        };
+        match std::thread::Builder::new()
+            .name("GameCube CPU".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || Self::run_guest(output))
+        {
+            Ok(worker) => self.guest = Some(worker),
+            Err(error) => {
+                log::warn!("Cannot start guest CPU: {error}");
+                event_loop.exit();
+            }
+        }
 
         self.window = Some(window);
         self.runtime = Some(runtime);
@@ -245,11 +281,25 @@ impl ApplicationHandler for GameApp {
                 info!("Menu toggle: {}", self.menu_visible);
             }
             WindowEvent::RedrawRequested => {
-                // Present the emulated external framebuffer (XFB) read from RAM.
-                let (addr, w, h) = (self.xfb_addr, self.xfb_w, self.xfb_h);
-                let rgba = read_xfb_rgba(&self.memory, addr, w, h);
                 if let Some(renderer) = runtime.renderer_mut() {
-                    if let Err(e) = renderer.present_framebuffer(&rgba, w, h) {
+                    if let Some(fifo) = &self.gx {
+                        for batch in fifo.try_iter().take(2) {
+                            renderer.submit_guest_gx(batch);
+                        }
+                    }
+                    let result = match renderer.present_guest_gx() {
+                        Ok(false) => {
+                            if let Some(memory) = &self.memory {
+                                let (addr, w, h) = (self.xfb_addr, self.xfb_w, self.xfb_h);
+                                let rgba = read_xfb_rgba(memory, addr, w, h);
+                                renderer.present_framebuffer(&rgba, w, h)
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        other => other.map(|_| ()),
+                    };
+                    if let Err(e) = result {
                         log::warn!("Present error: {e}");
                     }
                 }
@@ -259,6 +309,12 @@ impl ApplicationHandler for GameApp {
     }
 
     fn about_to_wait(&mut self, _event_loop: &winit::event_loop::ActiveEventLoop) {
+        if self.guest.as_ref().is_some_and(|guest| guest.is_finished()) {
+            match self.guest.take().unwrap().join() {
+                Ok(memory) => self.finish_guest(memory),
+                Err(_) => log::warn!("Guest CPU thread panicked"),
+            }
+        }
         if let Some(runtime) = self.runtime.as_mut() {
             if let Err(e) = runtime.update() {
                 log::warn!("Runtime update error: {}", e);
@@ -295,14 +351,12 @@ fn main() -> Result<()> {
         }
     }
 
-    // 3. Create the event loop and run. GameApp::new() runs the recompiled entry
-    //    (persisting its RAM), and the render loop presents that RAM as the XFB.
-    //    On a headless system there's no display, so exit cleanly.
+    // 3. Create the event loop. It owns the renderer while the guest CPU runs.
     let event_loop = match EventLoop::new() {
         Ok(el) => el,
         Err(e) => {
             log::warn!("No display ({e}); running recompiled entry headless then exiting.");
-            let _ = GameApp::new();
+            GameApp::run_guest(None);
             return Ok(());
         }
     };

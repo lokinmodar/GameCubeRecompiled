@@ -14,6 +14,7 @@ description = "Runtime library for GameCube recompiled games"
 doctest = false
 
 [dependencies]
+gcrecomp-core = { path = "../gcrecomp-core" }
 anyhow = { workspace = true }
 log = { workspace = true }
 wgpu = { workspace = true }

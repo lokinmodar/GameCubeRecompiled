@@ -1,10 +1,13 @@
 // Main renderer
 use crate::graphics::framebuffer::FrameBuffer;
+use crate::graphics::gx::guest::GuestGraphics;
 use crate::graphics::gx::GXProcessor;
 use crate::graphics::shaders::ShaderManager;
 use crate::graphics::upscaler::Upscaler;
 use anyhow::Result;
+use gcrecomp_core::runtime::gx::DrawBatch;
 use std::sync::Arc;
+use wgpu::util::DeviceExt;
 use wgpu::*;
 
 pub struct Renderer {
@@ -28,6 +31,9 @@ pub struct Renderer {
     blit: Option<Blit>,
     /// Cached XFB upload texture (recreated when the framebuffer size changes).
     xfb: Option<(Texture, u32, u32)>,
+    guest: GuestGraphics,
+    guest_pipeline: Option<RenderPipeline>,
+    guest_frame: bool,
 }
 
 /// Fullscreen-quad blit pipeline used to present a memory framebuffer.
@@ -128,6 +134,9 @@ impl Renderer {
             depth_view: Some(depth_view),
             blit: None,
             xfb: None,
+            guest: GuestGraphics::default(),
+            guest_pipeline: None,
+            guest_frame: false,
         })
     }
 
@@ -285,6 +294,105 @@ impl Renderer {
         &self.queue
     }
 
+    pub fn submit_guest_gx(&mut self, batch: DrawBatch) {
+        let vertices = self.guest.consume(batch.commands);
+        let Some(target) = &self.efb_view else { return };
+        let pipeline = self.guest_pipeline.get_or_insert_with(|| {
+            let shader = self.device.create_shader_module(ShaderModuleDescriptor {
+                label: Some("GX guest geometry"),
+                source: ShaderSource::Wgsl(r#"
+                    struct Vertex {
+                        @builtin(position) position: vec4<f32>,
+                        @location(0) color: vec4<f32>,
+                    };
+                    @vertex fn vs_main(@location(0) position: vec4<f32>, @location(1) color: vec4<f32>) -> Vertex {
+                        return Vertex(position, color);
+                    }
+                    @fragment fn fs_main(vertex: Vertex) -> @location(0) vec4<f32> {
+                        return vertex.color;
+                    }
+                "#.into()),
+            });
+            self.device.create_render_pipeline(&RenderPipelineDescriptor {
+                label: Some("GX guest geometry"),
+                layout: None,
+                vertex: VertexState {
+                    module: &shader,
+                    entry_point: "vs_main",
+                    buffers: &[VertexBufferLayout {
+                        array_stride: 32,
+                        step_mode: VertexStepMode::Vertex,
+                        attributes: &vertex_attr_array![0 => Float32x4, 1 => Float32x4],
+                    }],
+                },
+                fragment: Some(FragmentState {
+                    module: &shader,
+                    entry_point: "fs_main",
+                    targets: &[Some(ColorTargetState {
+                        format: self.config.format,
+                        blend: Some(BlendState::ALPHA_BLENDING),
+                        write_mask: ColorWrites::ALL,
+                    })],
+                }),
+                primitive: PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: MultisampleState::default(),
+                multiview: None,
+            })
+        });
+        let buffer = (!vertices.is_empty()).then(|| {
+            self.device.create_buffer_init(&util::BufferInitDescriptor {
+                label: Some("GX guest vertices"),
+                contents: bytemuck::cast_slice(&vertices),
+                usage: BufferUsages::VERTEX,
+            })
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&CommandEncoderDescriptor::default());
+        {
+            let [r, g, b, a] = self.guest.clear;
+            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                label: Some("GX guest frame"),
+                color_attachments: &[Some(RenderPassColorAttachment {
+                    view: target,
+                    resolve_target: None,
+                    ops: Operations {
+                        load: LoadOp::Clear(Color { r, g, b, a }),
+                        store: StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            if let Some(buffer) = &buffer {
+                pass.set_pipeline(pipeline);
+                pass.set_vertex_buffer(0, buffer.slice(..));
+                pass.draw(0..vertices.len() as u32, 0..1);
+            }
+        }
+        self.queue.submit([encoder.finish()]);
+        self.queue.on_submitted_work_done(move || {
+            let _ = batch.complete.send(());
+        });
+        self.guest_frame = true;
+        log::debug!("Submitted GX frame with {} vertices", vertices.len());
+    }
+
+    pub fn present_guest_gx(&mut self) -> Result<bool> {
+        self.device.poll(Maintain::Poll);
+        if !self.guest_frame {
+            return Ok(false);
+        }
+        self.ensure_blit();
+        let Some(view) = &self.efb_view else {
+            return Ok(false);
+        };
+        self.present_view(view)?;
+        Ok(true)
+    }
+
     fn ensure_blit(&mut self) {
         if self.blit.is_some() {
             return;
@@ -426,6 +534,10 @@ impl Renderer {
         );
 
         let view = tex.create_view(&TextureViewDescriptor::default());
+        self.present_view(&view)
+    }
+
+    fn present_view(&self, view: &TextureView) -> Result<()> {
         let blit = self.blit.as_ref().unwrap();
         let bind_group = self.device.create_bind_group(&BindGroupDescriptor {
             label: Some("blit bg"),
@@ -433,7 +545,7 @@ impl Renderer {
             entries: &[
                 BindGroupEntry {
                     binding: 0,
-                    resource: BindingResource::TextureView(&view),
+                    resource: BindingResource::TextureView(view),
                 },
                 BindGroupEntry {
                     binding: 1,

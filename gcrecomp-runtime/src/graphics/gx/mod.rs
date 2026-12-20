@@ -4,6 +4,7 @@
 // is the top-level façade exposed to the rest of the runtime.
 
 pub mod draw;
+pub(crate) mod guest;
 pub mod lighting;
 pub mod pipeline;
 pub mod state;

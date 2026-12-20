@@ -56,11 +56,21 @@ pub enum Command {
     },
 }
 
+/// Work ending at a PE finish command. The host returns the completion after
+/// submitting the drawing work, before the guest's interrupt is raised.
+#[derive(Debug)]
+pub struct DrawBatch {
+    pub commands: Vec<Command>,
+    pub complete: std::sync::mpsc::Sender<()>,
+}
+
 #[derive(Debug, Default)]
 struct VertexState {
     low: u32,
     high: u32,
     vat: [[u32; 3]; 8],
+    array_base: [u32; 12],
+    array_stride: [u8; 12],
 }
 
 impl VertexState {
@@ -71,6 +81,8 @@ impl VertexState {
             0x70..=0x77 | 0x80..=0x87 | 0x90..=0x97 => {
                 self.vat[usize::from(address & 7)][usize::from((address >> 4) - 7)] = value;
             }
+            0xa0..=0xab => self.array_base[usize::from(address & 15)] = value & 0x03ff_ffff,
+            0xb0..=0xbb => self.array_stride[usize::from(address & 15)] = value as u8,
             _ => {}
         }
     }
@@ -80,30 +92,127 @@ impl VertexState {
         let mut result = Vec::with_capacity(21);
         let mut push = |kind, mode, components, format, fraction| {
             if mode != 0 {
-                result.push(Attribute { kind, mode, components, format, fraction });
+                result.push(Attribute {
+                    kind,
+                    mode,
+                    components,
+                    format,
+                    fraction,
+                });
             }
         };
         for bit in 0..9 {
             let kind = AttributeKind::MatrixIndex;
             push(kind, ((self.low >> bit) & 1) as u8, 1, bit, 0);
         }
-        push(AttributeKind::Position, (self.low >> 9) as u8 & 3, 2 + (a as u8 & 1), (a >> 1) as u8 & 7, (a >> 4) as u8 & 31);
+        push(
+            AttributeKind::Position,
+            (self.low >> 9) as u8 & 3,
+            2 + (a as u8 & 1),
+            (a >> 1) as u8 & 7,
+            (a >> 4) as u8 & 31,
+        );
         let normal_mode = (self.low >> 11) as u8 & 3;
         let nbt = a & (1 << 9) != 0;
         let split = nbt && a >> 31 != 0 && normal_mode >= 2;
         for _ in 0..if split { 3 } else { 1 } {
-            push(AttributeKind::Normal, normal_mode, if nbt && !split { 9 } else { 3 }, (a >> 10) as u8 & 7, 0);
+            push(
+                AttributeKind::Normal,
+                normal_mode,
+                if nbt && !split { 9 } else { 3 },
+                (a >> 10) as u8 & 7,
+                0,
+            );
         }
         for index in 0..2 {
-            push(AttributeKind::Color(index), (self.low >> (13 + index * 2)) as u8 & 3, 4, (a >> (14 + index * 4)) as u8 & 7, 0);
+            push(
+                AttributeKind::Color(index),
+                (self.low >> (13 + index * 2)) as u8 & 3,
+                4,
+                (a >> (14 + index * 4)) as u8 & 7,
+                0,
+            );
         }
         let textures = [
-            a >> 21, b, b >> 9, b >> 18, (b >> 27) | (c << 4), c >> 5, c >> 14, c >> 23,
+            a >> 21,
+            b,
+            b >> 9,
+            b >> 18,
+            (b >> 27 & 15) | (c << 4),
+            c >> 5,
+            c >> 14,
+            c >> 23,
         ];
         for (index, value) in textures.into_iter().enumerate() {
-            push(AttributeKind::TexCoord(index as u8), (self.high >> (index * 2)) as u8 & 3, 1 + (value as u8 & 1), (value >> 1) as u8 & 7, (value >> 4) as u8 & 31);
+            push(
+                AttributeKind::TexCoord(index as u8),
+                (self.high >> (index * 2)) as u8 & 3,
+                1 + (value as u8 & 1),
+                (value >> 1) as u8 & 7,
+                (value >> 4) as u8 & 31,
+            );
         }
         result
+    }
+
+    fn expand_draw(&self, opcode: u8, packet: &[u8], ram: &[u8]) -> Option<(Command, usize)> {
+        let mut attributes = self.layout(usize::from(opcode & 7));
+        let count = word16(packet, 1);
+        let data = if attributes.iter().any(|attribute| attribute.mode > 1) {
+            let stride = attributes
+                .iter()
+                .map(|attr| attr.direct_bytes())
+                .sum::<usize>();
+            let bytes = stride * usize::from(count);
+            if bytes > MAX_BATCH_BYTES {
+                return None;
+            }
+            let mut expanded = Vec::with_capacity(bytes);
+            let mut offset = 3;
+            for _ in 0..count {
+                for &attribute in &attributes {
+                    let end = offset + attribute.fifo_bytes();
+                    let bytes = &packet[offset..end];
+                    if attribute.mode == 1 {
+                        expanded.extend_from_slice(bytes);
+                    } else {
+                        let slot = match attribute.kind {
+                            AttributeKind::Position => 0,
+                            AttributeKind::Normal => 1,
+                            AttributeKind::Color(index) => 2 + usize::from(index),
+                            AttributeKind::TexCoord(index) => 4 + usize::from(index),
+                            AttributeKind::MatrixIndex => unreachable!(),
+                        };
+                        let index = if attribute.mode == 2 {
+                            usize::from(bytes[0])
+                        } else {
+                            usize::from(word16(bytes, 0))
+                        };
+                        let start = self.array_base[slot] as usize
+                            + index * usize::from(self.array_stride[slot]);
+                        expanded
+                            .extend_from_slice(ram.get(start..start + attribute.direct_bytes())?);
+                    }
+                    offset = end;
+                }
+            }
+            for attribute in &mut attributes {
+                attribute.mode = 1;
+            }
+            expanded
+        } else {
+            packet[3..].to_vec()
+        };
+        let bytes = data.len() + 3;
+        Some((
+            Command::Draw {
+                primitive: opcode & 0xf8,
+                vertices: count,
+                attributes,
+                data,
+            },
+            bytes,
+        ))
     }
 }
 
@@ -115,13 +224,15 @@ pub(super) struct Fifo {
     pe_enable: u16,
     pe_pending: u16,
     token: u16,
-    output: Option<SyncSender<Vec<Command>>>,
+    output: Option<SyncSender<DrawBatch>>,
     batch: Vec<Command>,
     batch_bytes: usize,
+    finish: std::collections::VecDeque<std::sync::mpsc::Receiver<()>>,
+    decode_error_logged: bool,
 }
 
 impl Fifo {
-    pub fn attach(&mut self, output: SyncSender<Vec<Command>>) {
+    pub fn attach(&mut self, output: SyncSender<DrawBatch>) {
         self.output = Some(output);
     }
 
@@ -142,10 +253,28 @@ impl Fifo {
         u32::from(self.pe_enable & self.pe_pending) << 9
     }
 
+    pub fn poll(&mut self) {
+        while let Some(finish) = self.finish.front() {
+            match finish.try_recv() {
+                Ok(()) => {
+                    self.finish.pop_front();
+                    self.pe_pending |= 2;
+                    log::debug!("GX draw finished");
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.finish.pop_front();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+            }
+        }
+    }
+
     pub fn write(&mut self, bytes: &[u8], ram: &[u8]) {
         for &byte in bytes {
             if let Err(error) = self.push(byte, ram, 0) {
-                log::debug!("GX FIFO: {error}");
+                if !std::mem::replace(&mut self.decode_error_logged, true) {
+                    log::warn!("GX FIFO: {error}");
+                }
                 self.pending.clear();
                 self.length = 0;
             }
@@ -169,7 +298,9 @@ impl Fifo {
         }
         let opcode = self.pending[0];
         match opcode {
-            0x10 if self.length == 5 => self.length += 4 * (usize::from(word16(&self.pending, 1) & 15) + 1),
+            0x10 if self.length == 5 => {
+                self.length += 4 * (usize::from(word16(&self.pending, 1) & 15) + 1)
+            }
             0x80..=0xbf if self.length == 3 => {
                 let layout = self.vertex.layout(usize::from(opcode & 7));
                 let stride = layout.iter().map(|attr| attr.fifo_bytes()).sum::<usize>();
@@ -193,19 +324,30 @@ impl Fifo {
             0x08 => self.vertex.write(packet[1], word32(packet, 2)),
             0x10 => {
                 if self.output.is_some() {
-                    self.emit(Command::Xf(word16(packet, 3), packet[5..].chunks_exact(4).map(|w| word32(w, 0)).collect()), packet.len());
+                    self.emit(
+                        Command::Xf(
+                            word16(packet, 3),
+                            packet[5..].chunks_exact(4).map(|w| word32(w, 0)).collect(),
+                        ),
+                        packet.len(),
+                    );
                 }
             }
             0x40 => {
                 anyhow::ensure!(depth < 4, "nested display list limit");
-                let start = (word32(packet, 1) & 0x03ff_ffff) as usize;
-                let size = word32(packet, 5) as usize;
+                let start = (word32(packet, 1) & 0x03ff_ffe0) as usize;
+                let size = (word32(packet, 5) & !31) as usize;
                 anyhow::ensure!(size <= 4 * 1024 * 1024, "oversized display list");
-                let list = ram.get(start..start + size).ok_or_else(|| anyhow::anyhow!("display list outside MEM1"))?;
+                let list = ram
+                    .get(start..start + size)
+                    .ok_or_else(|| anyhow::anyhow!("display list outside MEM1"))?;
                 for &byte in list {
                     self.push(byte, ram, depth + 1)?;
                 }
-                anyhow::ensure!(self.pending.is_empty(), "partial command at display list end");
+                anyhow::ensure!(
+                    self.pending.is_empty(),
+                    "partial command at display list end"
+                );
             }
             0x61 => {
                 let register = packet[1];
@@ -216,25 +358,34 @@ impl Fifo {
                 match register {
                     0x45 if value & 255 == 2 => {
                         if let Some(output) = &self.output {
-                            let _ = output.send(std::mem::take(&mut self.batch));
+                            let (complete, submitted) = std::sync::mpsc::channel();
+                            let batch = DrawBatch {
+                                commands: std::mem::take(&mut self.batch),
+                                complete,
+                            };
+                            if output.send(batch).is_ok() {
+                                self.finish.push_back(submitted);
+                            }
                             self.batch_bytes = 0;
+                        } else {
+                            self.pe_pending |= 2;
+                            log::debug!("GX draw finished without a host renderer");
                         }
-                        self.pe_pending |= 2;
-                        log::debug!("GX draw finished");
                     }
                     0x47 | 0x48 => {
                         self.token = value as u16;
-                        if register == 0x48 { self.pe_pending |= 1; }
+                        if register == 0x48 {
+                            self.pe_pending |= 1;
+                        }
                     }
                     _ => {}
                 }
             }
-            0x80..=0xbf if self.output.is_some() => self.emit(Command::Draw {
-                primitive: packet[0] & 0xf8,
-                vertices: word16(packet, 1),
-                attributes: self.vertex.layout(usize::from(packet[0] & 7)),
-                data: packet[3..].to_vec(),
-            }, packet.len()),
+            0x80..=0xbf if self.output.is_some() => {
+                if let Some((command, bytes)) = self.vertex.expand_draw(packet[0], packet, ram) {
+                    self.emit(command, bytes);
+                }
+            }
             _ => {}
         }
         Ok(())
