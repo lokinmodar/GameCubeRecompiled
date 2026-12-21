@@ -733,6 +733,14 @@ mod tests {
         memory.write_u32(di::BASE + 28, 3)?;
         assert_eq!(memory.read_u32(di::BASE)?, 6);
         assert_eq!(memory.read_u32(di::BASE + 24)?, 32);
+
+        memory.write_u32(di::BASE, 0x0c)?;
+        memory.write_u32(di::BASE + 8, 0x1200_0000)?;
+        memory.write_u32(di::BASE + 20, 0x4080)?;
+        memory.write_u32(di::BASE + 28, 3)?;
+        assert_eq!(memory.read_u32(0x8000_4080)?, 2);
+        assert_eq!(memory.read_u32(0x8000_4084)?, 0x2002_0402);
+        assert_eq!(memory.read_u32(di::BASE)?, 0x18);
         Ok(())
     }
 

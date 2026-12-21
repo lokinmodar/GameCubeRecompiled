@@ -135,16 +135,24 @@ impl DiscInterface {
 
     fn execute(&mut self, command: u32, ram: &mut [u8]) -> Result<()> {
         match (command >> 24, command & 0xff) {
+            (0x12, _) => {
+                let (target, length) = self.dma_range(32)?;
+                let output = ram
+                    .get_mut(target..target + length as usize)
+                    .context("inquiry DMA outside MEM1")?;
+                let mut descriptor = [0u8; 32];
+                descriptor[..8].copy_from_slice(&[0, 0, 0, 2, 0x20, 0x02, 0x04, 0x02]);
+                output.copy_from_slice(&descriptor[..length as usize]);
+                self.complete_dma(length);
+            }
             (0xa8, subcommand @ (0 | 0x40)) => {
                 self.error = 0x052100; // Logical block address out of range.
-                ensure!(self.registers[7] & DMA != 0, "disc read requires DMA");
                 let (offset, requested) = if subcommand == 0x40 {
                     (0, 32)
                 } else {
                     (u64::from(self.registers[3]) << 2, self.registers[4])
                 };
-                let length = requested.min(self.registers[6]);
-                let target = self.registers[5] as usize;
+                let (target, length) = self.dma_range(requested)?;
                 ensure!(
                     offset + u64::from(length) <= self.size,
                     "read outside disc image"
@@ -154,9 +162,7 @@ impl DiscInterface {
                     .context("DMA outside MEM1")?;
                 self.file.seek(SeekFrom::Start(offset))?;
                 self.file.read_exact(output)?;
-                self.registers[5] += length;
-                self.registers[6] -= length;
-                self.error = 0;
+                self.complete_dma(length);
                 log::debug!(
                     "DI read complete offset={offset:#010x} length={length:#x} mem1={target:#010x}"
                 );
@@ -169,6 +175,17 @@ impl DiscInterface {
             }
         }
         Ok(())
+    }
+
+    fn dma_range(&self, requested: u32) -> Result<(usize, u32)> {
+        ensure!(self.registers[7] & DMA != 0, "DI command requires DMA");
+        Ok((self.registers[5] as usize, requested.min(self.registers[6])))
+    }
+
+    fn complete_dma(&mut self, length: u32) {
+        self.registers[5] += length;
+        self.registers[6] -= length;
+        self.error = 0;
     }
 }
 
