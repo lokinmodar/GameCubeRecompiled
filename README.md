@@ -203,6 +203,15 @@ cargo run --release --bin gcrecomp-cli -- path/to/game.dol output.rs
 
 See the [documentation](docs/) for detailed usage instructions, API reference, and examples.
 
+To give the generated game executable access to its original disc files, set
+`GCRECOMP_DISC_ISO` to the local GameCube ISO before launching it. The runtime
+opens the image read-only. Use the disc revision that matches the recompiled DOL.
+
+```powershell
+$env:GCRECOMP_DISC_ISO = 'D:\games\game.iso'
+.\target\debug\game.exe
+```
+
 ### Troubleshooting
 
 If you encounter issues, check [TROUBLESHOOTING.md](TROUBLESHOOTING.md) for common problems and solutions.

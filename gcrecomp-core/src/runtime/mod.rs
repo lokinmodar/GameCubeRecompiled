@@ -1,6 +1,7 @@
 mod audio;
 pub mod calling;
 pub mod context;
+mod di;
 mod dsp;
 mod exi;
 pub mod gx;

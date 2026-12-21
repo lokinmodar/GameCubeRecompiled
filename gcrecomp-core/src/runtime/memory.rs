@@ -20,6 +20,7 @@
 //! so we subtract this base address to get the RAM offset.
 
 use super::audio::{self, AudioStream};
+use super::di::{self, DiscInterface};
 use super::dsp::{self, DspInterface};
 use super::exi::{self, ExpansionInterface};
 use super::gx;
@@ -48,6 +49,7 @@ pub struct MemoryManager {
     dsp: DspInterface,
     video: VideoInterrupts,
     audio: AudioStream,
+    disc: Option<DiscInterface>,
     gx: gx::Fifo,
 }
 
@@ -74,8 +76,17 @@ impl MemoryManager {
             dsp: DspInterface::default(),
             video: VideoInterrupts::default(),
             audio: AudioStream::new(),
+            disc: None,
             gx: gx::Fifo::default(),
         }
+    }
+
+    /// Mount a raw GameCube ISO and install the boot-time disc header and FST.
+    pub fn mount_disc(&mut self, path: &std::path::Path) -> Result<u32> {
+        let file = std::fs::File::open(path)
+            .with_context(|| format!("open disc image {}", path.display()))?;
+        self.disc = Some(DiscInterface::mount(file, &mut self.ram)?);
+        self.read_u32(0x8000_0038)
     }
 
     /// Translate a virtual address to a physical RAM offset.
@@ -171,6 +182,9 @@ impl MemoryManager {
     /// Read a 32-bit value from I/O register space.
     #[inline]
     pub fn read_io_u32(&self, address: u32) -> Result<u32> {
+        if let Some(value) = self.disc.as_ref().and_then(|disc| disc.read(address)) {
+            return Ok(value);
+        }
         match address {
             audio::CONTROL => return Ok(self.audio.control()),
             audio::SAMPLE_COUNTER => return Ok(self.audio.count()),
@@ -184,7 +198,9 @@ impl MemoryManager {
                 } else {
                     0
                 };
-                return Ok((cause & !(PI_DSP | gx::PI_INTERRUPTS)) | dsp | self.gx.cause());
+                let disc = self.disc.as_ref().map_or(0, DiscInterface::cause);
+                return Ok((cause & !(PI_DSP | gx::PI_INTERRUPTS | di::PI_CAUSE))
+                    | dsp | self.gx.cause() | disc);
             }
             _ => {}
         }
@@ -210,6 +226,11 @@ impl MemoryManager {
     /// Write a 32-bit value to I/O register space.
     #[inline]
     pub fn write_io_u32(&mut self, address: u32, value: u32) -> Result<()> {
+        if let Some(disc) = &mut self.disc {
+            if disc.write(address, value, &mut self.ram) {
+                return Ok(());
+            }
+        }
         match address {
             gx::PORT => {
                 self.gx.write(&value.to_be_bytes(), &self.ram);
@@ -674,6 +695,47 @@ impl Default for MemoryManager {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn iso_dma_read_raises_and_acknowledges_di_interrupt() -> anyhow::Result<()> {
+        use super::{di, video, MemoryManager};
+        use std::io::Write;
+
+        let mut iso = tempfile::NamedTempFile::new()?;
+        let mut image = [0; 0x540];
+        image[..8].copy_from_slice(b"GCTE0002");
+        image[0x1c..0x20].copy_from_slice(&0xc233_9f3du32.to_be_bytes());
+        image[0x424..0x42c].copy_from_slice(&[0, 0, 4, 0x40, 0, 0, 0, 12]);
+        image[0x440] = 1;
+        image[0x44b] = 1;
+        image[0x500..0x520].fill(0xc7);
+        iso.write_all(&image)?;
+
+        let mut memory = MemoryManager::new();
+        let fst = memory.mount_disc(iso.path())?;
+        assert_eq!(fst, 0x817f_ffe0);
+        assert_eq!(memory.read_u32(0x8000_0038)?, 0x817f_ffe0);
+        assert_eq!(memory.read_u32(fst + 8)?, 1);
+        memory.write_u32(video::PI_MASK, 4)?;
+        for (offset, value) in [(0, 8), (8, 0xa800_0000), (12, 0x140), (16, 32), (20, 0x4000), (24, 32), (28, 3)] {
+            memory.write_u32(di::BASE + offset, value)?;
+        }
+        assert_eq!(memory.read_bytes(0x8000_4000, 32)?, &[0xc7; 32]);
+        assert_eq!(memory.read_u32(di::BASE + 24)?, 0);
+        assert_eq!(memory.read_u32(di::BASE)?, 0x18);
+        assert!(memory.external_interrupt_pending(std::time::Duration::ZERO)?);
+        assert_eq!(memory.read_u32(video::PI_CAUSE)? & 4, 4);
+        memory.write_u32(di::BASE, 0x18)?;
+        assert_eq!(memory.read_u32(video::PI_CAUSE)? & 4, 0);
+
+        memory.write_u32(di::BASE, 2)?;
+        memory.write_u32(di::BASE + 12, 0x150)?;
+        memory.write_u32(di::BASE + 24, 32)?;
+        memory.write_u32(di::BASE + 28, 3)?;
+        assert_eq!(memory.read_u32(di::BASE)?, 6);
+        assert_eq!(memory.read_u32(di::BASE + 24)?, 32);
+        Ok(())
+    }
+
     #[test]
     fn locked_cache_is_a_bounded_scratchpad() -> anyhow::Result<()> {
         use super::{MemoryManager, LOCKED_CACHE_BASE, LOCKED_CACHE_SIZE};

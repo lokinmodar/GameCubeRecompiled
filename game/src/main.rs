@@ -63,10 +63,21 @@ impl GameApp {
 
         // SDK init + DVD filesystem + load the DOL's real memory image into RAM.
         gcrecomp_core::runtime::sdk::os::os_init(&mut os_state, &mut memory);
-        os_state.init_dvd(assets::ARCHIVE);
         recompiled::load_image(&mut memory);
 
-        ctx.set_register(1, 0x817F_FF00); // r1 = stack pointer (top of MEM1)
+        let stack_top = if let Some(disc) = std::env::var_os("GCRECOMP_DISC_ISO") {
+            match memory.mount_disc(std::path::Path::new(&disc)) {
+                Ok(fst) => fst,
+                Err(error) => {
+                    log::error!("Cannot start guest with the selected ISO: {error:#}");
+                    return memory;
+                }
+            }
+        } else {
+            os_state.init_dvd(assets::ARCHIVE);
+            0x8180_0000
+        };
+        ctx.set_register(1, stack_top - 0x100);
         ctx.set_register(2, 0x8040_0000); // SDA2 base
         ctx.set_register(13, 0x8040_0000); // SDA base
 
